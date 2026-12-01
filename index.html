@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#242424">
+<title>Chỉnh màu ảnh</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div class="app" id="app">
+  <header class="top">
+    <div class="ttl-wrap">
+      <h1 class="ttl" id="title">Chỉnh màu ảnh</h1>
+      <span class="sub-status" id="saveStatus" aria-live="polite"></span>
+    </div>
+    <button class="btn" id="btnAutoTop" type="button" title="Tự động gợi ý 3 phương án phối màu">Tự màu</button>
+    <button class="btn" id="btnOpen" type="button">Mở ảnh</button>
+    <button class="ic" id="btnReset" type="button" aria-label="Đặt lại tất cả" title="Đặt lại">↺</button>
+    <input id="file" type="file" accept="image/*" hidden>
+    <input id="lutFile" type="file" accept=".cube,.zip,application/zip" multiple hidden>
+  </header>
+
+  <section class="stage" id="stage" aria-label="Khung ảnh">
+    <canvas id="cv"></canvas>
+    <div class="empty-wrap" id="emptyWrap">
+      <button class="empty" id="empty" type="button">Chạm để chọn ảnh từ máy</button>
+      <button class="empty-sub" id="btnResumeLast" type="button" hidden>Mở lại bản nháp gần nhất</button>
+    </div>
+    <button class="ov hold" id="btnHold" type="button">Giữ xem gốc</button>
+    <button class="ov zoom" id="btnZoom" type="button" aria-label="Phóng to khung ảnh" aria-pressed="false">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  </section>
+
+  <div class="dock">
+    <nav class="tabs" id="tabs" role="tablist" aria-label="Nhóm chỉnh sửa">
+      <button type="button" role="tab" data-t="light" aria-selected="true">Sáng</button>
+      <button type="button" role="tab" data-t="color" aria-selected="false">Màu</button>
+      <button type="button" role="tab" data-t="hsl" aria-selected="false">HSL</button>
+      <button type="button" role="tab" data-t="detail" aria-selected="false">Chi tiết</button>
+      <button type="button" role="tab" data-t="lut" aria-selected="false">LUT</button>
+      <button type="button" role="tab" data-t="auto" aria-selected="false">Tự động</button>
+      <button type="button" role="tab" data-t="xf" aria-selected="false">Xoay</button>
+      <button type="button" role="tab" data-t="drafts" aria-selected="false">Nháp</button>
+    </nav>
+    <main class="panel" id="panel"></main>
+  </div>
+</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
