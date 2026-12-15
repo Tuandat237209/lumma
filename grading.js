@@ -1330,7 +1330,7 @@ export async function requestAiColorGrade(
   previewBase64,
   promptText,
   apiKey = getGeminiApiKey(),
-  { model = 'gemini-2.5-flash', availableLuts = [], imageFingerprint = null, signal = null } = {}
+  { model = 'gemini-4-hydrogen', availableLuts = [], imageFingerprint = null, signal = null } = {}
 ) {
   const key = String(apiKey || getGeminiApiKey() || '').trim();
   if (!key) {
@@ -1378,8 +1378,8 @@ export async function requestAiColorGrade(
         ]
       }],
       generationConfig: {
-        temperature: 0.4,
-        responseMimeType: 'application/json'
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: 'LOW' }
       }
     })
   });
@@ -1394,7 +1394,10 @@ export async function requestAiColorGrade(
   }
 
   const payload = await res.json();
-  const rawText = payload?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+  const rawText = payload?.candidates?.[0]?.content?.parts
+    ?.filter((p) => !p.thought)
+    .map((p) => p.text || '')
+    .join('') || '';
   if (!rawText) throw new Error('Gemini không trả về dữ liệu phối màu.');
 
   const parsed = extractJsonObject(rawText);
