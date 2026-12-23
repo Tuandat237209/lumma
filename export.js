@@ -2,9 +2,9 @@
 // tạo ảnh thu nhỏ bản nháp, hỗ trợ chia sẻ Web Share API / tải tệp / xem trước nhấn giữ trên di động,
 // và xuất ngược công thức màu ra tệp .CUBE (3D LUT 17×17×17) cùng preset .XMP cho Lightroom.
 
-import { createEngine } from './engine.js';
-import { getLutById, LUT_TARGET_SIZE } from './storage.js';
-import { sanitizeAdj } from './grading.js';
+import { createEngine } from './engine.js?v=20261224';
+import { getLutById, LUT_TARGET_SIZE } from './storage.js?v=20261224';
+import { sanitizeAdj } from './grading.js?v=20261224';
 
 export const DEFAULT_EXPORT_MAX_EDGE = 2600;   // Giới hạn an toàn mặc định tránh tràn RAM trên di động
 export const MAX_GPU_EXPORT_EDGE = 16384;      // Trần tối đa khớp khuyến nghị của engine.js
@@ -27,35 +27,49 @@ async function decodeImageInput(source) {
   if (!source) throw new Error('Không có nguồn ảnh đầu vào.');
 
   if (source instanceof Blob) {
-    try {
-      const bmp = await createImageBitmap(source, { imageOrientation: 'from-image' });
-      return {
-        img: bmp,
-        width: bmp.width,
-        height: bmp.height,
-        close: () => bmp.close?.()
-      };
-    } catch {
-      const img = await new Promise((resolve, reject) => {
-        const el = new Image();
-        const url = URL.createObjectURL(source);
-        el.onload = () => {
-          URL.revokeObjectURL(url);
-          resolve(el);
-        };
-        el.onerror = () => {
-          URL.revokeObjectURL(url);
-          reject(new Error('Không thể giải mã tệp ảnh nguồn.'));
-        };
-        el.src = url;
-      });
-      return {
-        img,
-        width: img.naturalWidth || img.width,
-        height: img.naturalHeight || img.height,
-        close: () => {}
-      };
+    if (source.size === 0) throw new Error('Tệp ảnh nguồn rỗng (0 byte).');
+    if (typeof createImageBitmap === 'function') {
+      for (const opts of [{ imageOrientation: 'from-image' }, undefined]) {
+        try {
+          const bmp = opts ? await createImageBitmap(source, opts) : await createImageBitmap(source);
+          if (bmp && bmp.width > 0 && bmp.height > 0) {
+            return {
+              img: bmp,
+              width: bmp.width,
+              height: bmp.height,
+              close: () => bmp.close?.()
+            };
+          }
+          bmp?.close?.();
+        } catch { /* thử cách tiếp theo */ }
+      }
     }
+
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      const url = URL.createObjectURL(source);
+      el.onload = () => {
+        URL.revokeObjectURL(url);
+        const w = el.naturalWidth || el.width;
+        const h = el.naturalHeight || el.height;
+        if (!w || !h) {
+          reject(new Error('Ảnh nguồn có kích thước 0×0.'));
+          return;
+        }
+        resolve(el);
+      };
+      el.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Không thể giải mã tệp ảnh nguồn.'));
+      };
+      el.src = url;
+    });
+    return {
+      img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      close: () => {}
+    };
   }
 
   const width = source.naturalWidth || source.videoWidth || source.width;
@@ -65,29 +79,74 @@ async function decodeImageInput(source) {
   return { img: source, width, height, close: () => {} };
 }
 
-function canvasToBlob(canvas, mimeType, quality) {
-  if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
-    return Promise.resolve(null);
-  }
+function dataUrlToBlob(dataUrl, fallbackMime = 'image/jpeg') {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.includes(',')) return null;
+  const parts = dataUrl.split(',');
+  const mimeMatch = /data:([^;]+)/i.exec(parts[0]);
+  const mime = mimeMatch ? mimeMatch[1] : fallbackMime;
+  const bin = atob(parts[1]);
+  const len = bin.length;
+  if (!len) return null;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  const blob = new Blob([bytes], { type: mime });
+  return blob.size > 0 ? blob : null;
+}
+
+function rawToBlob(canvas, mimeType, quality) {
   return new Promise((resolve) => {
-    canvas.toBlob(
-      (blob) => {
-        if (blob && blob.size > 0) return resolve(blob);
-        // Dự phòng sang JPEG nếu trình duyệt không hỗ trợ mã hóa định dạng yêu cầu hoặc trả về Blob 0 byte
-        if (mimeType !== 'image/jpeg') {
-          canvas.toBlob(
-            (fallback) => resolve(fallback && fallback.size > 0 ? fallback : null),
-            'image/jpeg',
-            quality
-          );
-        } else {
-          resolve(null);
-        }
-      },
-      mimeType,
-      quality
-    );
+    try {
+      canvas.toBlob(
+        (blob) => resolve(blob && blob.size > 0 ? blob : null),
+        mimeType,
+        quality
+      );
+    } catch {
+      resolve(null);
+    }
   });
+}
+
+async function canvasToBlob(canvas, mimeType, quality) {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+    return null;
+  }
+
+  let blob = await rawToBlob(canvas, mimeType, quality);
+  if (!blob && mimeType !== 'image/jpeg') {
+    blob = await rawToBlob(canvas, 'image/jpeg', quality);
+  }
+  if (blob) return blob;
+
+  // Dự phòng cho WebView/di động khi WebGL canvas toBlob trả null hoặc 0 byte: sao chép sang canvas 2D tạm
+  const copy = document.createElement('canvas');
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  try {
+    const ctx = copy.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
+      blob = await rawToBlob(copy, mimeType, quality);
+      if (!blob && mimeType !== 'image/jpeg') {
+        blob = await rawToBlob(copy, 'image/jpeg', quality);
+      }
+      if (!blob) {
+        try {
+          blob = dataUrlToBlob(copy.toDataURL('image/jpeg', quality), 'image/jpeg');
+        } catch { /* bỏ qua */ }
+      }
+    }
+  } finally {
+    copy.width = copy.height = 0;
+  }
+
+  if (blob) return blob;
+
+  try {
+    return dataUrlToBlob(canvas.toDataURL('image/jpeg', quality), 'image/jpeg');
+  } catch {
+    return null;
+  }
 }
 
 function sanitizeFileBase(name, fallback = 'LumaGrade') {
@@ -154,26 +213,49 @@ async function resolveLutForAdj(adj, providedLut = null) {
 
 async function renderOffscreenToBlob(img, outW, outH, adj, lutRec, mimeType, quality) {
   if (!outW || !outH || outW <= 0 || outH <= 0) {
-    throw new Error('Kích thước đầu ra không hợp lệ.');
+    throw new Error('Kích thước đầu ra không hợp lệ (0×0).');
   }
 
   const cv = document.createElement('canvas');
-  cv.width = outW;
-  cv.height = outH;
+  cv.width = Math.max(1, Math.round(outW));
+  cv.height = Math.max(1, Math.round(outH));
 
   let eng = null;
   try {
     // Khớp maxSize với kích thước đích để engine.js thu nhỏ texture nguồn trước khi nạp lên GPU,
-    // giảm đáng kể đỉnh VRAM (đặc biệt hữu ích ở mức 2600px và nhánh dự phòng 2048px).
+    // giảm đáng kể đỉnh VRAM (đặc biệt hữu ích ở mức 2600px và nhánh dự phòng 2048px/1280px).
     eng = createEngine(cv, {
-      maxSize: Math.max(outW, outH),
+      maxSize: Math.max(cv.width, cv.height),
       keepSource: false,
       preserveDrawingBuffer: true,
       loseContextOnDestroy: true
     });
-    eng.setSourceImage(img);
+
+    const st = eng.getState();
+    if (!st || st.contextLost) {
+      throw new Error('Ngữ cảnh WebGL2 bị mất khi khởi tạo bộ xuất ảnh.');
+    }
+
+    // Bảo vệ trước giới hạn thực tế của GPU di động (MAX_RENDERBUFFER_SIZE / MAX_VIEWPORT_DIMS / MAX_TEXTURE_SIZE)
+    const maxGpuW = Math.min(st.maxTextureSize || MAX_GPU_EXPORT_EDGE, st.maxRenderbufferSize || MAX_GPU_EXPORT_EDGE, st.maxViewportWidth || MAX_GPU_EXPORT_EDGE);
+    const maxGpuH = Math.min(st.maxTextureSize || MAX_GPU_EXPORT_EDGE, st.maxRenderbufferSize || MAX_GPU_EXPORT_EDGE, st.maxViewportHeight || MAX_GPU_EXPORT_EDGE);
+    if (cv.width > maxGpuW || cv.height > maxGpuH) {
+      const k = Math.min(maxGpuW / cv.width, maxGpuH / cv.height);
+      cv.width = Math.max(1, Math.floor(cv.width * k));
+      cv.height = Math.max(1, Math.floor(cv.height * k));
+    }
+
+    const uploaded = eng.setSourceImage(img);
+    if (!uploaded) {
+      throw new Error('Không thể nạp ảnh nguồn lên GPU để xuất.');
+    }
     if (lutRec && lutRec.data) eng.setLut(lutRec);
-    eng.renderFrame(adj);
+
+    // Kết xuất lại khung hình ngay trước khi xuất để đảm bảo drawing buffer luôn hợp lệ
+    const rendered = eng.renderFrame(adj);
+    if (!rendered) {
+      throw new Error('Không thể kết xuất khung hình WebGL (canvas rỗng hoặc mất context).');
+    }
 
     const gl = cv.getContext('webgl2') || cv.getContext('webgl');
     if (!gl || gl.isContextLost()) {
@@ -188,15 +270,17 @@ async function renderOffscreenToBlob(img, outW, outH, adj, lutRec, mimeType, qua
     // Đợi GPU hoàn tất ghi vào drawing buffer trước khi toBlob (tránh lệch nhịp trên Mali/Adreno)
     gl.finish();
 
-    if (cv.width <= 0 || cv.height <= 0 || gl.drawingBufferWidth <= 0 || gl.drawingBufferHeight <= 0) {
+    const actualW = gl.drawingBufferWidth || 0;
+    const actualH = gl.drawingBufferHeight || 0;
+    if (cv.width <= 0 || cv.height <= 0 || actualW <= 0 || actualH <= 0) {
       throw new Error('Canvas đầu ra có kích thước 0×0.');
     }
 
     const blob = await canvasToBlob(cv, mimeType, quality);
     if (!blob || blob.size === 0) {
-      throw new Error('Trình duyệt không thể mã hóa ảnh đầu ra.');
+      throw new Error('Trình duyệt không thể mã hóa ảnh đầu ra (tệp 0 byte).');
     }
-    return blob;
+    return { blob, width: actualW, height: actualH };
   } finally {
     eng?.destroy();
     cv.width = cv.height = 0;
@@ -207,7 +291,7 @@ async function renderOffscreenToBlob(img, outW, outH, adj, lutRec, mimeType, qua
  * Kết xuất ảnh hoàn chỉnh theo toàn bộ đường ống màu của engine.js.
  * - Mặc định giới hạn cạnh dài ở 2600px để ổn định bộ nhớ di động; truyền `maxEdge: 0` để giữ độ phân giải gốc.
  * - Trên Safari iOS, tự giữ trần tổng điểm ảnh ở mức an toàn (15 MP) trừ khi truyền `maxPixels: 0`.
- * - Nếu xảy ra mất ngữ cảnh WebGL hoặc thiếu bộ nhớ, tự động hạ về 2048px và thử lại một lần.
+ * - Nếu xảy ra mất ngữ cảnh WebGL hoặc thiếu bộ nhớ, tự động hạ về 2048px (rồi 1280px) và thử lại.
  */
 export async function exportHighResBlob(
   source,
@@ -227,12 +311,14 @@ export async function exportHighResBlob(
   try {
     const cap = maxEdge && maxEdge > 0 ? Math.min(maxEdge, MAX_GPU_EXPORT_EDGE) : MAX_GPU_EXPORT_EDGE;
     let scale = Math.min(1, cap / Math.max(decoded.width, decoded.height));
+    let capped = false;
 
     // Giữ dưới trần diện tích canvas trên Safari iOS để tránh tràn RAM / tự tải lại trang
     if (maxPixels && maxPixels > 0) {
       const targetPixels = decoded.width * scale * (decoded.height * scale);
       if (targetPixels > maxPixels) {
         scale *= Math.sqrt(maxPixels / targetPixels);
+        capped = true;
       }
     }
 
@@ -240,31 +326,44 @@ export async function exportHighResBlob(
     const scaledH = Math.max(1, Math.round(decoded.height * scale));
 
     const rotated = adj.rotation % 180 !== 0;
-    let outW = rotated ? scaledH : scaledW;
-    let outH = rotated ? scaledW : scaledH;
+    const reqW = rotated ? scaledH : scaledW;
+    const reqH = rotated ? scaledW : scaledH;
     const safeQuality = clamp(Number(quality) || DEFAULT_JPEG_QUALITY, 0.5, 1);
 
-    let blob;
-    try {
-      blob = await renderOffscreenToBlob(decoded.img, outW, outH, adj, lutRec, mimeType, safeQuality);
-    } catch (firstErr) {
-      // Dự phòng hạ cạnh dài về 2048px (đồng thời giảm maxSize texture xuống 2048) nếu GPU cạn VRAM
-      if (Math.max(outW, outH) > 2048) {
-        const retryScale = 2048 / Math.max(outW, outH);
-        outW = Math.max(1, Math.round(outW * retryScale));
-        outH = Math.max(1, Math.round(outH * retryScale));
-        blob = await renderOffscreenToBlob(decoded.img, outW, outH, adj, lutRec, mimeType, safeQuality);
-      } else {
-        throw firstErr;
-      }
+    const attempts = [[reqW, reqH]];
+    const maxDim = Math.max(reqW, reqH);
+    if (maxDim > 2048) {
+      const r2 = 2048 / maxDim;
+      attempts.push([Math.max(1, Math.round(reqW * r2)), Math.max(1, Math.round(reqH * r2))]);
+    }
+    if (maxDim > 1280) {
+      const r3 = 1280 / maxDim;
+      attempts.push([Math.max(1, Math.round(reqW * r3)), Math.max(1, Math.round(reqH * r3))]);
     }
 
+    let result = null;
+    let lastErr = null;
+    for (let i = 0; i < attempts.length; i++) {
+      const [tw, th] = attempts[i];
+      try {
+        result = await renderOffscreenToBlob(decoded.img, tw, th, adj, lutRec, mimeType, safeQuality);
+        if (i > 0) capped = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!result) throw lastErr || new Error('Không thể kết xuất ảnh.');
+
+    if (result.width < reqW || result.height < reqH) capped = true;
+
     return {
-      blob,
-      width: outW,
-      height: outH,
-      mimeType: blob.type || mimeType,
-      size: blob.size
+      blob: result.blob,
+      width: result.width,
+      height: result.height,
+      mimeType: result.blob.type || mimeType,
+      size: result.blob.size,
+      capped
     };
   } finally {
     decoded.close();
@@ -343,9 +442,15 @@ export async function exportCubeText(
       preserveDrawingBuffer: true,
       loseContextOnDestroy: true
     });
-    eng.setSourceImage(srcCv);
+    const okSrc = eng.setSourceImage(srcCv);
+    if (!okSrc) {
+      throw new Error('Không thể nạp bảng màu lên GPU khi tạo tệp .CUBE.');
+    }
     if (lutRec && lutRec.data) eng.setLut(lutRec);
-    eng.renderFrame(bakeAdj);
+    const okDraw = eng.renderFrame(bakeAdj);
+    if (!okDraw) {
+      throw new Error('Không thể kết xuất bảng màu khi tạo tệp .CUBE.');
+    }
 
     const gl = glCv.getContext('webgl2') || glCv.getContext('webgl');
     if (!gl || gl.isContextLost()) {
@@ -353,7 +458,12 @@ export async function exportCubeText(
     }
     gl.finish();
 
+    if (glCv.width <= 0 || glCv.height <= 0 || gl.drawingBufferWidth <= 0 || gl.drawingBufferHeight <= 0) {
+      throw new Error('Bộ đệm WebGL rỗng (0×0) khi tạo tệp .CUBE.');
+    }
+
     const readCtx = readCv.getContext('2d', { willReadFrequently: true });
+    if (!readCtx) throw new Error('Không thể đọc dữ liệu ảnh tạm khi tạo tệp .CUBE.');
     readCtx.drawImage(glCv, 0, 0, w, h);
     const outPx = readCtx.getImageData(0, 0, w, h).data;
 
@@ -515,10 +625,12 @@ export function downloadBlob(blob, fileName = 'image.jpg') {
   a.href = url;
   a.download = fileName;
   a.rel = 'noopener';
-  a.style.display = 'none';
+  a.style.position = 'fixed';
+  a.style.left = '-9999px';
+  a.style.top = '0';
   document.body.appendChild(a);
   a.click();
-  a.remove();
+  setTimeout(() => a.remove(), 1500);
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 

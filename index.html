@@ -5,14 +5,42 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#242424">
-<title>Chỉnh màu ảnh</title>
-<link rel="stylesheet" href="./style.css">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="LumaGrade">
+<link rel="manifest" href="./manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png">
+<link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+<meta name="description" content="Trình chỉnh màu ảnh WebGL2 chuyên nghiệp hỗ trợ LUT 3D (.cube), HSL, khử mù và phối màu AI ngay trên trình duyệt.">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="vi_VN">
+<meta property="og:site_name" content="LumaGrade">
+<meta property="og:title" content="LumaGrade — Chỉnh màu ảnh">
+<meta property="og:description" content="Trình chỉnh màu ảnh WebGL2 chuyên nghiệp hỗ trợ LUT 3D (.cube), HSL, khử mù và phối màu AI ngay trên trình duyệt.">
+<meta property="og:url" content="https://tuandat237209.github.io/lumma/">
+<meta property="og:image" content="https://tuandat237209.github.io/lumma/icons/icon-512-maskable.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="512">
+<meta property="og:image:height" content="512">
+<meta property="og:image:alt" content="Biểu tượng LumaGrade">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="LumaGrade — Chỉnh màu ảnh">
+<meta name="twitter:description" content="Trình chỉnh màu ảnh WebGL2 chuyên nghiệp hỗ trợ LUT 3D (.cube), HSL, khử mù và phối màu AI ngay trên trình duyệt.">
+<meta name="twitter:image" content="https://tuandat237209.github.io/lumma/icons/icon-512-maskable.png">
+<title>LumaGrade — Chỉnh màu ảnh</title>
+<link rel="stylesheet" href="./style.css?v=20261224">
 </head>
 <body>
 <div class="app" id="app">
   <header class="top">
+    <img class="brand-logo" src="./icons/icon-192.png" alt="LumaGrade" width="24" height="24">
     <div class="ttl-wrap">
-      <h1 class="ttl" id="title">Chỉnh màu ảnh</h1>
+      <h1 class="ttl" id="title">LumaGrade</h1>
       <span class="sub-status" id="saveStatus" aria-live="polite"></span>
     </div>
     <button class="btn" id="btnAutoTop" type="button" title="Tự động gợi ý 3 phương án phối màu">Tự màu</button>
@@ -37,6 +65,11 @@
   </section>
 
   <div class="dock">
+    <div class="install-bar" id="installBar" hidden>
+      <span class="install-txt">Cài LumaGrade để chạy toàn màn hình</span>
+      <button class="btn sm pri" id="btnInstall" type="button">Cài đặt ứng dụng</button>
+      <button class="ic install-x" id="btnInstallDismiss" type="button" aria-label="Ẩn gợi ý cài đặt">×</button>
+    </div>
     <nav class="tabs" id="tabs" role="tablist" aria-label="Nhóm chỉnh sửa">
       <button type="button" role="tab" data-t="light" aria-selected="true">Sáng</button>
       <button type="button" role="tab" data-t="color" aria-selected="false">Màu</button>
@@ -102,6 +135,6 @@
   </div>
 </div>
 
-<script type="module" src="./app.js"></script>
+<script type="module" src="./app.js?v=20261224"></script>
 </body>
 </html>

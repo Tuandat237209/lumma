@@ -1,4 +1,4 @@
-import { initEngine, setSourceImage, setLut, renderFrame, resizeViewport } from './engine.js';
+import { initEngine, setSourceImage, setLut, renderFrame, resizeViewport, getEngineState } from './engine.js?v=20261224';
 import {
   openDatabases,
   saveLut,
@@ -7,11 +7,12 @@ import {
   deleteLut,
   clearAllLuts,
   createThumbnailBlob,
+  createDraftPreviewBlob,
   saveDraft,
   listDrafts,
   loadDraft,
   deleteDraft
-} from './storage.js';
+} from './storage.js?v=20261224';
 import {
   createDefaultAdj,
   sanitizeAdj,
@@ -21,12 +22,20 @@ import {
   analyzeImageFingerprint,
   computeAutoAdjust,
   suggestColorGrades,
+  DEFAULT_GEMINI_MODEL,
+  sanitizeApiKey,
+  normalizeGeminiModel,
+  isDeprecatedGeminiModel,
+  migrateLegacyGeminiModel,
   saveGeminiApiKey,
   getGeminiApiKey,
   clearGeminiApiKey,
   hasGeminiApiKey,
+  saveGeminiModel,
+  getGeminiModel,
+  fetchAvailableGeminiModels,
   requestAiColorGrade
-} from './grading.js';
+} from './grading.js?v=20261224';
 import {
   DEFAULT_EXPORT_MAX_EDGE,
   DEFAULT_JPEG_QUALITY,
@@ -38,7 +47,7 @@ import {
   shareBlob,
   createExportPreviewUrl,
   revokeExportPreviewUrl
-} from './export.js';
+} from './export.js?v=20261224';
 
 // Nhóm thanh trượt chuẩn (-100..100, hoặc min tùy chỉnh)
 const GROUPS = {
@@ -141,7 +150,10 @@ let activeHslBand = 0;
 let suggestions = [];
 let activeSuggestionId = null;
 let aiBusy = false;
+let aiModelBusy = false;
+let aiModels = [];
 let aiNote = '';
+let aiNoteIsError = false;
 
 let draftMetas = [];
 let draftThumbUrls = [];
@@ -273,6 +285,7 @@ panel.innerHTML =
 
     <div class="bar">
       <span class="sec-ttl">Phối màu AI (Gemini)</span>
+      <span class="model-pill" id="activeModelLabel">Mô hình: ${escHtml(DEFAULT_GEMINI_MODEL)}</span>
     </div>
     <textarea class="area" id="aiPrompt" placeholder="Mô tả phong cách mong muốn, ví dụ: nắng chiều phim Kodak ấm dịu, giữ da tự nhiên..."></textarea>
     <div class="auto-actions">
@@ -282,16 +295,25 @@ panel.innerHTML =
 
     <details class="key-box" id="keyBox">
       <summary>
-        <span>Gemini API Key</span>
+        <span>Gemini API Key &amp; Mô hình</span>
         <span class="key-badge" id="keyBadge">Chưa lưu</span>
       </summary>
       <div class="key-body">
         <div class="field-row">
-          <input class="txt" id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Nhập khóa AIza...">
+          <input class="txt" id="apiKeyInput" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Nhập khóa AIza...">
           <button class="btn sm pri" type="button" data-act="save-key">Lưu</button>
           <button class="btn sm" type="button" data-act="clear-key">Xóa</button>
         </div>
-        <p class="hint" style="margin:0">Khóa chỉ lưu cục bộ trong trình duyệt (localStorage) trên thiết bị này.</p>
+        <button class="btn sm model-check-btn" type="button" id="btnCheckModels" data-act="check-models">Kiểm tra API Key &amp; Tải danh sách mô hình</button>
+        <label class="field-lbl" for="aiModelSelect">Chọn mô hình hỗ trợ generateContent</label>
+        <select class="sel" id="aiModelSelect" aria-label="Chọn mô hình Gemini"></select>
+        <label class="field-lbl" for="aiModelInput">Hoặc nhập tay tên mô hình</label>
+        <div class="field-row">
+          <input class="txt" id="aiModelInput" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${escHtml(DEFAULT_GEMINI_MODEL)}">
+          <button class="btn sm" type="button" data-act="save-model">Áp dụng</button>
+        </div>
+        <p class="model-status" id="aiModelStatus" aria-live="polite"></p>
+        <p class="hint" style="margin:0">Khóa API và tên mô hình chỉ lưu cục bộ trong trình duyệt (localStorage) trên thiết bị này.</p>
       </div>
     </details>
 
@@ -322,12 +344,16 @@ panel.querySelectorAll('input[type=range]').forEach(syncRange);
 
 const tabs = [...document.querySelectorAll('#tabs button')];
 function showTab(t) {
+  const prevTab = activeTab;
   activeTab = t;
   tabs.forEach((b) => b.setAttribute('aria-selected', b.dataset.t === t));
   panel.querySelectorAll('.pane').forEach((p) => {
     p.hidden = p.dataset.p !== t;
   });
   panel.scrollTop = 0;
+  if (prevTab === 'drafts' && t !== 'drafts') {
+    clearDraftThumbUrls();
+  }
   if (t === 'drafts') refreshDraftsList();
 }
 $('#tabs').onclick = (e) => {
@@ -492,24 +518,71 @@ async function handleLutImport(files) {
 
     await refreshLutList();
     if (savedCount > 0) {
-      const errNote = res.errors.length ? ` (bỏ qua ${res.errors.length} tệp lỗi)` : '';
-      showToast(`Đã nhập ${savedCount} LUT vào kho${errNote}.`, 3000);
+      const errNote = res.errors.length ? ` (bỏ qua ${res.errors.length} tệp lỗi: ${res.errors[0].message})` : '';
+      showToast(`Đã nhập ${savedCount} LUT vào kho${errNote}.`, res.errors.length ? 4800 : 3000);
     } else if (res.errors.length) {
-      showToast(res.errors[0].message || 'Không có tệp .cube hợp lệ.', 3200);
+      showToast(res.errors[0].message || 'Không có tệp .cube hợp lệ. Hãy giải nén tệp .zip trước khi nhập.', 4800);
     } else {
-      showToast('Không tìm thấy tệp .cube nào.', 2600);
+      showToast('Không tìm thấy tệp .cube nào. Nếu là tệp .zip, vui lòng giải nén trước khi nhập.', 4200);
     }
   } catch (err) {
     console.error(err);
-    showToast(err?.message || 'Lỗi khi nhập tệp LUT.', 3200);
+    showToast(err?.message || 'Lỗi khi nhập tệp LUT. Hãy giải nén tệp .zip và chọn lại tệp .cube.', 4200);
   } finally {
     progEl.hidden = true;
   }
 }
 
 /* ==========================================================================
-   5. TỰ PHỐI MÀU (3 GỢI Ý) + GEMINI API KEY + PHỐI MÀU AI
+   5. TỰ PHỐI MÀU (3 GỢI Ý) + GEMINI API KEY + MÔ HÌNH + PHỐI MÀU AI
    ========================================================================== */
+
+function setAiNote(text, isError = false) {
+  aiNote = text || '';
+  aiNoteIsError = !!isError;
+  const noteEl = $('#aiNote');
+  if (!noteEl) return;
+  noteEl.textContent = aiNote;
+  noteEl.classList.toggle('err', aiNoteIsError);
+  noteEl.hidden = !aiNote;
+}
+
+function setModelStatus(text, isError = false) {
+  const el = $('#aiModelStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('err', !!isError);
+  el.classList.toggle('ok', !!text && !isError);
+}
+
+function syncModelUi() {
+  const active = getGeminiModel();
+  const labelEl = $('#activeModelLabel');
+  const selectEl = $('#aiModelSelect');
+  const inputEl = $('#aiModelInput');
+
+  if (labelEl) labelEl.textContent = `Mô hình: ${active}`;
+
+  if (selectEl) {
+    const items = aiModels.length
+      ? [...aiModels]
+      : [{ id: active, displayName: `${active} (mặc định)` }];
+    if (!items.some((m) => m.id === active)) {
+      items.unshift({ id: active, displayName: `${active} (đang chọn)` });
+    }
+    selectEl.innerHTML = items
+      .map((m) => {
+        const label = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
+        return `<option value="${escHtml(m.id)}">${escHtml(label)}</option>`;
+      })
+      .join('');
+    selectEl.value = active;
+  }
+
+  if (inputEl && document.activeElement !== inputEl) {
+    inputEl.value = active;
+  }
+}
 
 function syncKeyBadge() {
   const badge = $('#keyBadge');
@@ -521,6 +594,97 @@ function syncKeyBadge() {
   }
   if (input && document.activeElement !== input) {
     input.value = saved ? getGeminiApiKey() : '';
+  }
+}
+
+function resolveCurrentInputApiKey({ persist = false } = {}) {
+  const inputVal = sanitizeApiKey($('#apiKeyInput')?.value || '');
+  if (inputVal) {
+    if (persist) {
+      const ok = saveGeminiApiKey(inputVal);
+      syncKeyBadge();
+      if (!ok) {
+        showToast('Trình duyệt đang chặn localStorage nên không lưu được API Key lâu dài.', 3800);
+      }
+    }
+    return inputVal;
+  }
+  return getGeminiApiKey();
+}
+
+function applyManualGeminiModel(rawModel) {
+  const cleaned = normalizeGeminiModel(rawModel);
+  if (!cleaned) {
+    showToast('Vui lòng nhập tên mô hình Gemini hợp lệ.');
+    return false;
+  }
+  if (isDeprecatedGeminiModel(cleaned)) {
+    const next = saveGeminiModel(DEFAULT_GEMINI_MODEL);
+    syncModelUi();
+    setModelStatus(`Mô hình cũ "${cleaned}" không còn được dùng. Đã tự chuyển sang "${next}".`, false);
+    showToast(`Đã tự chuyển từ ${cleaned} sang ${next}.`, 3600);
+    return true;
+  }
+  const saved = saveGeminiModel(cleaned);
+  syncModelUi();
+  setModelStatus(`Đang dùng mô hình: ${saved}`, false);
+  showToast(`Đã chọn mô hình: ${saved}`);
+  return true;
+}
+
+async function checkGeminiModels() {
+  if (aiModelBusy) return;
+  const key = resolveCurrentInputApiKey({ persist: true });
+  if (!key) {
+    const keyBox = $('#keyBox');
+    if (keyBox) keyBox.open = true;
+    $('#apiKeyInput')?.focus();
+    setModelStatus('Vui lòng nhập Gemini API Key trước khi kiểm tra.', true);
+    showToast('Hãy nhập Gemini API Key trước.');
+    return;
+  }
+
+  const btn = $('#btnCheckModels');
+  aiModelBusy = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Đang kiểm tra API Key...';
+  }
+  setModelStatus('Đang gọi GET /v1beta/models để tải danh sách mô hình...', false);
+
+  try {
+    const list = await fetchAvailableGeminiModels(key);
+    aiModels = list;
+    if (!list.length) {
+      syncModelUi();
+      setModelStatus('API Key hợp lệ nhưng không tìm thấy mô hình Gemini nào hỗ trợ generateContent.', true);
+      showToast('Không tìm thấy mô hình generateContent khả dụng.', 3600);
+      return;
+    }
+
+    const current = getGeminiModel();
+    const stillExists = list.some((m) => m.id === current);
+    if (!stillExists) {
+      const next = saveGeminiModel(list[0].id);
+      syncModelUi();
+      setModelStatus(`Tìm thấy ${list.length} mô hình. "${current}" không khả dụng với key này nên đã chuyển sang "${next}".`, false);
+    } else {
+      syncModelUi();
+      setModelStatus(`API Key hợp lệ! Đã tải ${list.length} mô hình hỗ trợ generateContent.`, false);
+    }
+    showToast(`Đã tải ${list.length} mô hình Gemini hợp lệ.`);
+  } catch (err) {
+    console.error(err);
+    const msg = err?.message || 'Không kiểm tra được API Key.';
+    setModelStatus(msg, true);
+    setAiNote(msg, true);
+    showToast('Kiểm tra API Key thất bại — xem chi tiết trong khung thông báo.', 4000);
+  } finally {
+    aiModelBusy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Kiểm tra API Key & Tải danh sách mô hình';
+    }
   }
 }
 
@@ -582,38 +746,50 @@ async function runAiColorGrade() {
     showToast('Hãy mở một ảnh trước khi dùng AI phối màu.');
     return;
   }
-  if (!hasGeminiApiKey()) {
+
+  const key = resolveCurrentInputApiKey({ persist: true });
+  if (!key) {
     const keyBox = $('#keyBox');
     if (keyBox) keyBox.open = true;
     $('#apiKeyInput')?.focus();
+    setAiNote('Chưa có Gemini API Key. Vui lòng nhập và lưu khóa API trước.', true);
     showToast('Hãy nhập và lưu Gemini API Key trước.');
     return;
   }
 
+  // Đọc tên mô hình hiện tại từ ô nhập tay (nếu người dùng đã gõ khác) hoặc localStorage
+  const inputModel = normalizeGeminiModel($('#aiModelInput')?.value || '');
+  if (inputModel && inputModel !== getGeminiModel()) {
+    saveGeminiModel(inputModel);
+  }
+  const selectedModel = getGeminiModel();
+  syncModelUi();
+
   const promptText = ($('#aiPrompt')?.value || '').trim();
   const btn = $('#btnAiGrade');
-  const noteEl = $('#aiNote');
   aiBusy = true;
   if (btn) {
     btn.disabled = true;
-    btn.textContent = 'Đang phân tích...';
+    btn.textContent = `Đang gọi ${selectedModel}...`;
   }
+  setAiNote(`Đang gửi ảnh tới mô hình: ${selectedModel}...`, false);
 
   try {
-    const res = await requestAiColorGrade(aiPreviewBase64, promptText, getGeminiApiKey(), {
+    const res = await requestAiColorGrade(aiPreviewBase64, promptText, key, {
+      model: selectedModel,
       availableLuts: lutMetas,
       imageFingerprint
     });
-    aiNote = res.note || 'Đã áp dụng bảng màu đề xuất từ Gemini.';
-    if (noteEl) {
-      noteEl.textContent = aiNote;
-      noteEl.hidden = false;
-    }
+    const usedModel = res.model || selectedModel;
+    syncModelUi();
+    setAiNote(`[${usedModel}] ${res.note || 'Đã áp dụng bảng màu đề xuất từ Gemini.'}`, false);
     await applyAdj({ ...res.adj, rotation: adj.rotation, flipH: adj.flipH }, { save: true });
-    showToast('Đã áp dụng màu từ Gemini AI.');
+    showToast(`Đã áp dụng màu từ ${usedModel}.`);
   } catch (err) {
     console.error(err);
-    showToast(err?.message || 'Lỗi gọi Gemini AI.', 3400);
+    const msg = err?.message || `Lỗi gọi Gemini AI [mô hình: ${selectedModel}].`;
+    setAiNote(msg, true);
+    showToast(`Lỗi Gemini (${err?.status || 'mạng'}) — xem chi tiết phía trên.`, 4200);
   } finally {
     aiBusy = false;
     if (btn) {
@@ -675,15 +851,25 @@ async function renderExportPreview() {
 
     if (seq !== exportSeq || exportModal.hidden) return;
 
+    if (!res.blob || res.blob.size === 0 || res.width <= 0 || res.height <= 0) {
+      throw new Error('Ảnh xuất ra bị rỗng (0×0). Hãy thử chọn mức 2048px.');
+    }
+
     exportBlob = res.blob;
     exportFileName = buildExportFileName(currentFileName, 'jpg');
     exportPreviewUrl = createExportPreviewUrl(res.blob);
 
+    expImg.onerror = () => {
+      expImg.hidden = true;
+      expLoading.textContent = 'Không hiển thị được bản xem trước ảnh xuất. Hãy thử nút "Tải tệp JPG" hoặc mức 2048px.';
+      expLoading.hidden = false;
+    };
     expImg.src = exportPreviewUrl;
     expImg.hidden = false;
     expLoading.hidden = true;
     expTip.hidden = false;
-    expMeta.textContent = `${res.width} × ${res.height} px · ${formatBytes(res.size)} · JPG`;
+    const capNote = res.capped ? ' · Đã tối ưu kích thước cho thiết bị' : '';
+    expMeta.textContent = `${res.width} × ${res.height} px · ${formatBytes(res.size)} · JPG${capNote}`;
     btnExpShare.disabled = false;
     btnExpDownload.disabled = false;
   } catch (err) {
@@ -871,23 +1057,69 @@ function scheduleAutoSave() {
    8. MỞ ẢNH TỪ MÁY HOẶC KHÔI PHỤC BẢN NHÁP
    ========================================================================== */
 
-async function decodeImageSource(blob) {
+function describeImageDecodeError(blob, fileName, lastErr) {
+  const lower = String(fileName || '').toLowerCase();
+  const mime = String(blob?.type || '').toLowerCase();
+  if (!blob || blob.size === 0) {
+    return 'Tệp ảnh rỗng (0 byte). Hãy kiểm tra ảnh đã tải xong về máy chưa (ví dụ ảnh trên iCloud/Google Photos).';
+  }
+  if (/\.(heic|heif)$/i.test(lower) || /heic|heif/.test(mime)) {
+    return 'Trình duyệt hiện tại không giải mã được ảnh HEIC/HEIF. Hãy chuyển sang JPG/PNG hoặc mở bằng Safari trên iPhone.';
+  }
+  if (/\.(raw|dng|cr2|cr3|nef|arw|orf|rw2|tif|tiff|psd)$/i.test(lower)) {
+    return 'Định dạng ảnh chuyên dụng (RAW/TIFF/PSD) chưa hỗ trợ trực tiếp trên trình duyệt. Hãy xuất sang JPG, PNG hoặc WebP trước.';
+  }
+  if (lastErr && /memory|alloc|quota|size|too large/i.test(String(lastErr.message || lastErr))) {
+    return 'Ảnh quá lớn nên trình duyệt thiếu RAM để giải mã. Hãy giảm kích thước ảnh hoặc đóng bớt tab khác.';
+  }
+  const typeNote = mime ? ` (${mime})` : '';
+  return `Không giải mã được tệp ảnh "${fileName || 'không tên'}"${typeNote}. Hỗ trợ JPG, PNG, WebP, AVIF, GIF, BMP.`;
+}
+
+async function decodeImageSource(blob, fileName = '') {
+  if (!(blob instanceof Blob) || blob.size === 0) {
+    return { img: null, error: describeImageDecodeError(blob, fileName, null) };
+  }
+
+  let lastErr = null;
+  if (typeof createImageBitmap === 'function') {
+    for (const opts of [{ imageOrientation: 'from-image' }, undefined]) {
+      try {
+        const bmp = opts ? await createImageBitmap(blob, opts) : await createImageBitmap(blob);
+        if (bmp && bmp.width > 0 && bmp.height > 0) {
+          return { img: bmp, error: '' };
+        }
+        bmp?.close?.();
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+
   try {
-    return await createImageBitmap(blob, { imageOrientation: 'from-image' });
-  } catch {
-    return await new Promise((res, rej) => {
-      const img = new Image();
+    const img = await new Promise((res, rej) => {
+      const el = new Image();
       const url = URL.createObjectURL(blob);
-      img.onload = () => {
+      el.onload = () => {
         URL.revokeObjectURL(url);
-        res(img);
+        const w = el.naturalWidth || el.width;
+        const h = el.naturalHeight || el.height;
+        if (!w || !h) {
+          rej(new Error('Ảnh có kích thước 0×0'));
+          return;
+        }
+        res(el);
       };
-      img.onerror = (err) => {
+      el.onerror = () => {
         URL.revokeObjectURL(url);
-        rej(err);
+        rej(new Error('Image element decode failed'));
       };
-      img.src = url;
-    }).catch(() => null);
+      el.src = url;
+    });
+    return { img, error: '' };
+  } catch (err) {
+    lastErr = err || lastErr;
+    return { img: null, error: describeImageDecodeError(blob, fileName, lastErr) };
   }
 }
 
@@ -901,43 +1133,77 @@ function buildAiPreviewBase64(src, maxEdge = 512, quality = 0.78) {
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
-  const ctx = c.getContext('2d');
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(src, 0, 0, w, h);
-  const dataUrl = c.toDataURL('image/jpeg', quality);
-  c.width = c.height = 0;
-  return dataUrl;
+  try {
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', quality);
+  } catch {
+    return null;
+  } finally {
+    c.width = c.height = 0;
+  }
 }
 
 async function openImageBlob(blob, { fileName = 'Ảnh chưa đặt tên', draftId = null, initialAdj = null, saveNewBlob = true } = {}) {
-  const src = await decodeImageSource(blob);
+  const safeName = (fileName && String(fileName).trim()) || 'Ảnh chưa đặt tên';
+  const { img: src, error } = await decodeImageSource(blob, safeName);
   if (!src) {
-    showToast('Không đọc được tệp ảnh này (hỗ trợ JPG, PNG, WebP).', 3000);
+    showToast(error || 'Không đọc được tệp ảnh này.', 4600);
     return false;
   }
 
-  imgWidth = src.naturalWidth || src.width || 0;
-  imgHeight = src.naturalHeight || src.height || 0;
+  let thumbBlob;
+  let draftBlob;
+  try {
+    const w = src.naturalWidth || src.width || 0;
+    const h = src.naturalHeight || src.height || 0;
+    if (w <= 0 || h <= 0) {
+      showToast('Ảnh có kích thước không hợp lệ (0×0).', 3600);
+      return false;
+    }
 
-  setSourceImage(src);
-  sampleImgData = extractSampleImageData(src, 64);
-  imageFingerprint = analyzeImageFingerprint(sampleImgData);
-  aiPreviewBase64 = buildAiPreviewBase64(src, 512, 0.78);
+    const st = getEngineState();
+    if (st?.contextLost) {
+      showToast('WebGL đang bị gián đoạn. Vui lòng chờ giây lát hoặc tải lại trang.', 3800);
+      return false;
+    }
 
-  const thumbBlob = saveNewBlob ? await createThumbnailBlob(src, 240, 0.78) : undefined;
-  src.close?.();
+    const uploaded = setSourceImage(src);
+    if (!uploaded) {
+      showToast('Không thể nạp ảnh lên GPU WebGL. Ảnh có thể quá lớn hoặc bộ nhớ đang đầy.', 4000);
+      return false;
+    }
+
+    imgWidth = w;
+    imgHeight = h;
+    sampleImgData = extractSampleImageData(src, 64);
+    imageFingerprint = analyzeImageFingerprint(sampleImgData);
+    aiPreviewBase64 = buildAiPreviewBase64(src, 512, 0.78);
+
+    if (saveNewBlob) {
+      thumbBlob = await createThumbnailBlob(src, 240, 0.76);
+      // Nén nhẹ bản xem trước khi lưu nháp vào IndexedDB để tránh tràn RAM điện thoại
+      draftBlob = await createDraftPreviewBlob(src, { fallbackBlob: blob });
+    }
+  } catch (err) {
+    console.error(err);
+    showToast(err?.message || 'Lỗi khi xử lý ảnh đầu vào.', 3800);
+    return false;
+  } finally {
+    src.close?.();
+  }
 
   loaded = true;
   currentSourceBlob = blob;
-  currentFileName = fileName;
+  currentFileName = safeName;
   emptyWrap.hidden = true;
-  $('#title').textContent = fileName;
+  $('#title').textContent = safeName;
 
   suggestions = [];
   activeSuggestionId = null;
-  aiNote = '';
-  const noteEl = $('#aiNote');
-  if (noteEl) noteEl.hidden = true;
+  setAiNote('', false);
   renderSuggestions();
 
   const nextAdj = initialAdj ? sanitizeAdj(initialAdj) : createDefaultAdj();
@@ -947,13 +1213,13 @@ async function openImageBlob(blob, { fileName = 'Ảnh chưa đặt tên', draft
     if (saveNewBlob) {
       const savedMeta = await saveDraft({
         id: draftId,
-        name: fileName,
-        fileName,
+        name: safeName,
+        fileName: safeName,
         width: imgWidth,
         height: imgHeight,
         adj,
         thumbBlob,
-        blob
+        blob: draftBlob || blob
       });
       currentDraftId = savedMeta.id;
       setSaveStatus('Đã lưu nháp');
@@ -967,7 +1233,7 @@ async function openImageBlob(blob, { fileName = 'Ảnh chưa đặt tên', draft
     console.error(err);
     currentDraftId = draftId;
     setSaveStatus('Không lưu được nháp');
-    showToast(err?.message || 'Không thể lưu bản nháp vào bộ nhớ.', 3200);
+    showToast(err?.message || 'Không thể lưu bản nháp vào bộ nhớ.', 3400);
   }
   return true;
 }
@@ -1157,29 +1423,73 @@ panel.addEventListener('click', async (e) => {
   } else if (act === 'ai-grade') {
     await runAiColorGrade();
   } else if (act === 'save-key') {
-    const val = ($('#apiKeyInput')?.value || '').trim();
+    const val = sanitizeApiKey($('#apiKeyInput')?.value || '');
     if (!val) return showToast('Vui lòng nhập khóa API hợp lệ.');
-    saveGeminiApiKey(val);
+    const ok = saveGeminiApiKey(val);
     syncKeyBadge();
-    showToast('Đã lưu Gemini API Key.');
+    if (ok) {
+      setModelStatus('Đã lưu API Key cục bộ. Bấm "Kiểm tra API Key & Tải danh sách mô hình" để xác nhận.', false);
+      showToast('Đã lưu Gemini API Key.');
+    } else {
+      setModelStatus('Trình duyệt đang chặn localStorage nên không lưu được API Key.', true);
+      showToast('Không thể lưu API Key vào localStorage (chế độ ẩn danh/bị chặn).', 3800);
+    }
   } else if (act === 'clear-key') {
     clearGeminiApiKey();
+    aiModels = [];
     syncKeyBadge();
+    syncModelUi();
+    setModelStatus('Đã xóa API Key khỏi thiết bị.', false);
     showToast('Đã xóa Gemini API Key.');
+  } else if (act === 'check-models') {
+    await checkGeminiModels();
+  } else if (act === 'save-model') {
+    applyManualGeminiModel($('#aiModelInput')?.value || '');
   } else if (act === 'refresh-drafts') {
     await refreshDraftsList();
   }
 });
 
+panel.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el && el.id === 'aiModelSelect') {
+    const chosen = normalizeGeminiModel(el.value);
+    if (chosen) {
+      const saved = saveGeminiModel(chosen);
+      syncModelUi();
+      setModelStatus(`Đang dùng mô hình: ${saved}`, false);
+      showToast(`Đã chọn mô hình: ${saved}`);
+    }
+  }
+});
+
+panel.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target?.id === 'aiModelInput') {
+    e.preventDefault();
+    applyManualGeminiModel(e.target.value);
+  }
+});
+
 // Mở ảnh & nhập LUT
-const pickImageFile = () => engineOk && $('#file').click();
+const pickImageFile = () => {
+  if (!engineOk) {
+    showToast('Thiết bị chưa hỗ trợ WebGL2 để mở ảnh.', 3400);
+    return;
+  }
+  $('#file').click();
+};
 $('#btnOpen').onclick = emptyBtn.onclick = pickImageFile;
 $('#file').onchange = async (e) => {
   const f = e.target.files?.[0];
   e.target.value = '';
   if (!f) return;
-  await flushAutoSaveMeta();
-  await openImageBlob(f, { fileName: f.name, saveNewBlob: true });
+  try {
+    await flushAutoSaveMeta();
+    await openImageBlob(f, { fileName: f.name || 'anh_tu_may', saveNewBlob: true });
+  } catch (err) {
+    console.error(err);
+    showToast(err?.message || 'Không thể đọc tệp ảnh vừa chọn.', 4200);
+  }
 };
 
 $('#lutFile').onchange = async (e) => {
@@ -1208,7 +1518,7 @@ const hold = (on) => {
 for (const el of [btnHold, cv]) {
   el.addEventListener('pointerdown', (e) => {
     e.preventDefault();
-    el.setPointerCapture(e.pointerId);
+    try { el.setPointerCapture(e.pointerId); } catch { /* bỏ qua pointer tổng hợp */ }
     hold(true);
   });
   for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) {
@@ -1220,17 +1530,138 @@ for (const el of [btnHold, cv]) {
 $('#btnReset').onclick = () => loaded && resetAllAdjustments();
 $('#btnZoom').onclick = (e) => e.currentTarget.setAttribute('aria-pressed', app.classList.toggle('big'));
 
-// Lưu ngay thông số khi người dùng rời tab / khóa màn hình
+// Lưu ngay thông số và giải phóng URL xem trước khi rời trang
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && autoSaveTimer) flushAutoSaveMeta();
 });
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', (e) => {
   if (autoSaveTimer) flushAutoSaveMeta();
+  if (!e.persisted) {
+    clearDraftThumbUrls();
+    if (exportPreviewUrl) {
+      revokeExportPreviewUrl(exportPreviewUrl);
+      exportPreviewUrl = '';
+    }
+  }
 });
 
 /* ==========================================================================
-   10. KHỞI ĐỘNG ENGINE & NẠP KHO DỮ LIỆU BAN ĐẦU
+   10. PWA (SERVICE WORKER & NÚT CÀI ĐẶT), DI TRÚ MÔ HÌNH CŨ & KHỞI ĐỘNG ENGINE
    ========================================================================== */
+
+let deferredInstallPrompt = null;
+let installDismissed = false;
+const installBar = $('#installBar');
+const btnInstall = $('#btnInstall');
+const btnInstallDismiss = $('#btnInstallDismiss');
+
+function isStandaloneMode() {
+  try {
+    return (
+      window.matchMedia?.('(display-mode: standalone)').matches ||
+      window.matchMedia?.('(display-mode: fullscreen)').matches ||
+      window.navigator?.standalone === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hideInstallBar() {
+  if (installBar) installBar.hidden = true;
+}
+
+function updateInstallBarVisibility() {
+  if (!installBar) return;
+  const shouldShow = !!deferredInstallPrompt && !installDismissed && !isStandaloneMode();
+  installBar.hidden = !shouldShow;
+}
+
+if (isStandaloneMode()) {
+  hideInstallBar();
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  updateInstallBarVisibility();
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  hideInstallBar();
+  showToast('Đã cài đặt LumaGrade lên màn hình chính!', 3400);
+});
+
+window.matchMedia?.('(display-mode: standalone)')?.addEventListener?.('change', updateInstallBarVisibility);
+
+if (btnInstall) {
+  btnInstall.onclick = async () => {
+    if (!deferredInstallPrompt) {
+      hideInstallBar();
+      return;
+    }
+    btnInstall.disabled = true;
+    try {
+      const promptEvent = deferredInstallPrompt;
+      deferredInstallPrompt = null;
+      await promptEvent.prompt();
+      const choice = await promptEvent.userChoice.catch(() => null);
+      if (choice?.outcome === 'accepted') {
+        hideInstallBar();
+        showToast('Đang cài đặt LumaGrade...', 2800);
+      } else {
+        hideInstallBar();
+      }
+    } catch (err) {
+      console.error(err);
+      hideInstallBar();
+    } finally {
+      btnInstall.disabled = false;
+    }
+  };
+}
+
+if (btnInstallDismiss) {
+  btnInstallDismiss.onclick = () => {
+    installDismissed = true;
+    hideInstallBar();
+  };
+}
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && window.isSecureContext) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('./sw.js', { scope: './', updateViaCache: 'none' })
+      .then((reg) => {
+        reg.update().catch(() => {});
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              worker.postMessage({ type: 'SKIP_WAITING' });
+              showToast('Đã tải bản cập nhật mới — mở lại app để áp dụng.', 3600);
+            }
+          });
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            reg.update().catch(() => {});
+          }
+        });
+      })
+      .catch((err) => {
+        console.warn('Không đăng ký được Service Worker:', err);
+      });
+  });
+}
+
+const migration = migrateLegacyGeminiModel();
+if (migration.migrated) {
+  setModelStatus(`Đã tự chuyển đổi mô hình cũ "${migration.from}" sang "${migration.to}".`, false);
+  showToast(`Đã tự gỡ mô hình cũ ${migration.from}, chuyển sang ${migration.to}.`, 4200);
+}
 
 try {
   initEngine(cv);
@@ -1247,6 +1678,7 @@ try {
 
 syncHslUi();
 syncKeyBadge();
+syncModelUi();
 
 openDatabases()
   .then(() => Promise.all([refreshLutList(), refreshDraftsList()]))

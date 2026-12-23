@@ -2,9 +2,11 @@
 // phân tích dấu vân tay quang học (ảnh & LUT), chạy thử nghiệm trên mẫu ảnh nhỏ để đề xuất 3 phương án phối màu,
 // và tích hợp tùy chọn Gemini API Key lưu trong localStorage.
 
-import { LUT_TARGET_SIZE, resampleLut3D, buildLutPreviewGradient } from './storage.js';
+import { LUT_TARGET_SIZE, resampleLut3D, buildLutPreviewGradient } from './storage.js?v=20261224';
 
 export const GEMINI_KEY_STORAGE = 'lumagrade_gemini_api_key';
+export const GEMINI_MODEL_STORAGE = 'lumagrade_gemini_model';
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 export const HSL_BAND_NAMES = Object.freeze([
   'red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'purple', 'magenta'
 ]);
@@ -201,15 +203,32 @@ function makeLutId() {
   return `lut_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function detectBinaryArchive(bytes) {
+  if (!bytes || bytes.length < 2) return null;
+  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4B && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07)) {
+    return 'zip';
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) {
+    return 'rar';
+  }
+  if (bytes.length >= 6 && bytes[0] === 0x37 && bytes[1] === 0x7A && bytes[2] === 0xBC && bytes[3] === 0xAF && bytes[4] === 0x27 && bytes[5] === 0x1C) {
+    return '7z';
+  }
+  if (bytes[0] === 0x1F && bytes[1] === 0x8B) {
+    return 'gz';
+  }
+  return null;
+}
+
 /**
  * Phân tích tệp .cube trực tiếp từ ReadableStream<Uint8Array> theo từng dòng,
- * không tạo chuỗi khổng lồ trong bộ nhớ và chuẩn hóa ngay về 17×17×17 Float32Array.
+ * bỏ qua BOM/dòng trống/chú thích, không phân biệt hoa thường từ khóa và phát hiện tệp nén bị chọn nhầm.
  */
 export async function parseCubeStream(byteStream, fallbackName = 'LUT', { source = 'file' } = {}) {
   if (!byteStream) throw new Error('Luồng dữ liệu .cube không hợp lệ.');
 
-  const textStream = byteStream.pipeThrough(new TextDecoderStream('utf-8'));
-  const reader = textStream.getReader();
+  const rawReader = byteStream.getReader();
+  let decoder = null;
 
   let title = '';
   let size3D = 0;
@@ -219,33 +238,41 @@ export async function parseCubeStream(byteStream, fallbackName = 'LUT', { source
   let raw = null;
   let ptr = 0;
   let carry = '';
-  let firstChunk = true;
+  let checkedHeader = false;
 
   const processLine = (rawLine) => {
-    const hash = rawLine.indexOf('#');
-    const line = (hash === -1 ? rawLine : rawLine.slice(0, hash)).trim();
+    const cleaned = rawLine.replace(/\uFEFF/g, '');
+    const hash = cleaned.indexOf('#');
+    const line = (hash === -1 ? cleaned : cleaned.slice(0, hash)).trim();
     if (!line) return;
 
     const c0 = line.charCodeAt(0);
     if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
-      const sp = line.search(/\s/);
-      const key = (sp === -1 ? line : line.slice(0, sp)).toUpperCase();
-      const val = sp === -1 ? '' : line.slice(sp + 1).trim();
+      const m = /^([A-Za-z0-9_]+)\s*=?\s*(.*)$/.exec(line);
+      const key = m ? m[1].toUpperCase() : line.toUpperCase();
+      const val = m ? m[2].trim() : '';
 
       if (key === 'TITLE') {
         title = val.replace(/^["']|["']$/g, '').trim();
       } else if (key === 'LUT_3D_SIZE') {
-        size3D = parseInt(val, 10);
-        if (!Number.isFinite(size3D) || size3D < 2 || size3D > 129) {
+        const parsed = /^\d+$/.test(val) ? parseInt(val, 10) : NaN;
+        if (!Number.isFinite(parsed) || parsed < 2 || parsed > 129) {
           throw new Error(`LUT_3D_SIZE không hợp lệ: ${val}`);
         }
+        size3D = parsed;
+        size1D = 0;
         raw = new Float32Array(size3D * size3D * size3D * 3);
+        ptr = 0;
       } else if (key === 'LUT_1D_SIZE') {
-        size1D = parseInt(val, 10);
-        if (!Number.isFinite(size1D) || size1D < 2 || size1D > 65536) {
+        const parsed = /^\d+$/.test(val) ? parseInt(val, 10) : NaN;
+        if (!Number.isFinite(parsed) || parsed < 2 || parsed > 65536) {
           throw new Error(`LUT_1D_SIZE không hợp lệ: ${val}`);
         }
-        raw = new Float32Array(size1D * 3);
+        if (size3D === 0) {
+          size1D = parsed;
+          raw = new Float32Array(size1D * 3);
+          ptr = 0;
+        }
       } else if (key === 'DOMAIN_MIN') {
         const p = val.split(/\s+/).map(Number);
         if (p.length >= 3 && p.every(Number.isFinite)) domainMin = [p[0], p[1], p[2]];
@@ -275,29 +302,47 @@ export async function parseCubeStream(byteStream, fallbackName = 'LUT', { source
     }
   };
 
+  const processTextChunk = (text) => {
+    if (!text) return;
+    const combined = carry + text;
+    let start = 0;
+    for (let i = 0; i < combined.length; i++) {
+      if (combined.charCodeAt(i) === 10) {
+        processLine(combined.slice(start, i));
+        start = i + 1;
+      }
+    }
+    carry = combined.slice(start);
+  };
+
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await rawReader.read();
       if (done) break;
-      let chunk = value;
-      if (firstChunk) {
-        firstChunk = false;
-        if (chunk.charCodeAt(0) === 0xFEFF) chunk = chunk.slice(1);
-      }
-      const combined = carry + chunk;
-      let start = 0;
-      for (let i = 0; i < combined.length; i++) {
-        const ch = combined.charCodeAt(i);
-        if (ch === 10) {
-          processLine(combined.slice(start, i));
-          start = i + 1;
+      if (!value || !value.byteLength) continue;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+
+      if (!checkedHeader) {
+        checkedHeader = true;
+        const archiveType = detectBinaryArchive(bytes);
+        if (archiveType) {
+          throw new Error(`Tệp "${fallbackName}" là tệp nén (.${archiveType}). Vui lòng giải nén trước khi nhập tệp .cube.`);
+        }
+        if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+          decoder = new TextDecoder('utf-16le');
+        } else if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+          decoder = new TextDecoder('utf-16be');
+        } else {
+          decoder = new TextDecoder('utf-8');
         }
       }
-      carry = combined.slice(start);
+
+      processTextChunk(decoder.decode(bytes, { stream: true }));
     }
+    if (decoder) processTextChunk(decoder.decode());
     if (carry) processLine(carry);
   } finally {
-    reader.releaseLock();
+    rawReader.releaseLock();
   }
 
   let data17;
@@ -331,7 +376,7 @@ export async function parseCubeStream(byteStream, fallbackName = 'LUT', { source
       }
     }
   } else {
-    throw new Error(`Tệp "${fallbackName}" không phải định dạng .cube hợp lệ.`);
+    throw new Error(`Không tìm thấy LUT_3D_SIZE hoặc LUT_1D_SIZE trong "${fallbackName}". Hãy kiểm tra tệp đã giải nén đúng định dạng .cube chưa.`);
   }
 
   // Giải phóng ngay mảng raw kích thước lớn (ví dụ 65³) trước khi trả về
@@ -406,6 +451,7 @@ async function readZipCentralDirectory(zipFile) {
   let pos = 0;
   while (pos + 46 <= cdBuf.byteLength) {
     if (cdView.getUint32(pos, true) !== 0x02014b50) break;
+    const flags = cdView.getUint16(pos + 8, true);
     const method = cdView.getUint16(pos + 10, true);
     let compSize = cdView.getUint32(pos + 20, true);
     let uncompSize = cdView.getUint32(pos + 24, true);
@@ -445,7 +491,16 @@ async function readZipCentralDirectory(zipFile) {
     // Lọc đúng tệp .cube hợp lệ, bỏ qua thư mục rác macOS
     const base = name.slice(name.lastIndexOf('/') + 1);
     if (!name.endsWith('/') && /\.cube$/i.test(base) && !name.includes('__MACOSX/') && !base.startsWith('._')) {
-      entries.push({ name, base, method, compSize, uncompSize, localHeaderOffset });
+      entries.push({
+        name,
+        base,
+        flags,
+        encrypted: (flags & 0x01) !== 0,
+        method,
+        compSize,
+        uncompSize,
+        localHeaderOffset
+      });
     }
   }
 
@@ -454,8 +509,7 @@ async function readZipCentralDirectory(zipFile) {
 
 /**
  * Giải nén từng tệp .cube bên trong .zip theo luồng bằng DecompressionStream('deflate-raw').
- * Nếu truyền callback `onLut(lutRec)`, mỗi LUT sẽ được xử lý/lưu ngay rồi giải phóng,
- * giữ mức tiêu thụ RAM cực thấp kể cả với gói ZIP hàng trăm LUT.
+ * Nếu gặp ZIP mã hóa, nén không hỗ trợ hoặc trình duyệt thiếu DecompressionStream, báo lỗi rõ nhắc giải nén trước.
  */
 export async function readZipLutsStream(zipFile, { onLut = null, onProgress = null, signal = null } = {}) {
   const entries = await readZipCentralDirectory(zipFile);
@@ -466,11 +520,18 @@ export async function readZipLutsStream(zipFile, { onLut = null, onProgress = nu
     if (signal?.aborted) break;
     const entry = entries[i];
     try {
+      if (entry.encrypted) {
+        throw new Error('Tệp .zip có đặt mật khẩu. Vui lòng giải nén trước rồi nhập từng tệp .cube.');
+      }
+      if ((entry.flags & 0x08) !== 0 && entry.compSize === 0) {
+        throw new Error('Định dạng .zip chưa hỗ trợ giải nén trực tiếp. Vui lòng giải nén tệp .zip trước khi nhập .cube.');
+      }
+
       // Chỉ đọc 30 byte Local File Header để tính đúng vị trí bắt đầu luồng nén
       const lhBuf = await zipFile.slice(entry.localHeaderOffset, entry.localHeaderOffset + 30).arrayBuffer();
       const lhView = new DataView(lhBuf);
       if (lhView.getUint32(0, true) !== 0x04034b50) {
-        throw new Error('Local header không hợp lệ.');
+        throw new Error('Cấu trúc tệp .zip không hợp lệ. Vui lòng giải nén trước khi nhập .cube.');
       }
       const lfNameLen = lhView.getUint16(26, true);
       const lfExtraLen = lhView.getUint16(28, true);
@@ -482,11 +543,11 @@ export async function readZipLutsStream(zipFile, { onLut = null, onProgress = nu
         stream = slice.stream();
       } else if (entry.method === 8) {
         if (typeof DecompressionStream !== 'function') {
-          throw new Error('Trình duyệt chưa hỗ trợ DecompressionStream để giải nén ZIP.');
+          throw new Error('Trình duyệt chưa hỗ trợ giải nén trực tiếp .zip. Vui lòng giải nén tệp .zip trước khi nhập tệp .cube.');
         }
         stream = slice.stream().pipeThrough(new DecompressionStream('deflate-raw'));
       } else {
-        throw new Error(`Thuật toán nén ZIP không hỗ trợ (method ${entry.method}).`);
+        throw new Error(`Thuật toán nén .zip không hỗ trợ (method ${entry.method}). Vui lòng giải nén trước khi nhập tệp .cube.`);
       }
 
       const lutRec = await parseCubeStream(stream, entry.base, { source: `zip:${zipFile.name}` });
@@ -516,21 +577,40 @@ export async function importLutFiles(fileList, { onLut = null, onProgress = null
   for (const file of files) {
     if (signal?.aborted) break;
     const lower = (file.name || '').toLowerCase();
+    const isZipMime = /zip/i.test(file.type || '');
 
-    if (lower.endsWith('.zip')) {
-      const res = await readZipLutsStream(file, {
-        signal,
-        onLut: async (lut) => {
-          processed++;
-          if (onLut) await onLut(lut);
-          else results.push(lut);
-        },
-        onProgress: (done, total, entryName) => onProgress?.({ file: file.name, entry: entryName, done, total })
-      });
-      errors.push(...res.errors);
+    if (lower.endsWith('.zip') || isZipMime) {
+      try {
+        const res = await readZipLutsStream(file, {
+          signal,
+          onLut: async (lut) => {
+            processed++;
+            if (onLut) await onLut(lut);
+            else results.push(lut);
+          },
+          onProgress: (done, total, entryName) => onProgress?.({ file: file.name, entry: entryName, done, total })
+        });
+        errors.push(...res.errors);
+        if (res.totalFound === 0) {
+          errors.push({
+            file: file.name,
+            message: `Không tìm thấy tệp .cube trong "${file.name}". Vui lòng giải nén tệp .zip và kiểm tra lại tệp .cube bên trong.`
+          });
+        }
+      } catch (err) {
+        errors.push({
+          file: file.name,
+          message: err?.message
+            ? `${err.message} (Gợi ý: hãy giải nén tệp .zip trước rồi chọn các tệp .cube.)`
+            : `Không thể đọc tệp nén "${file.name}". Vui lòng giải nén trước khi nhập tệp .cube.`
+        });
+      }
     } else if (lower.endsWith('.cube')) {
       try {
-        const lut = await parseCubeStream(file.stream(), file.name, { source: 'file' });
+        const stream = typeof file.stream === 'function'
+          ? file.stream()
+          : new Response(file).body;
+        const lut = await parseCubeStream(stream, file.name, { source: 'file' });
         processed++;
         if (onLut) await onLut(lut);
         else results.push(lut);
@@ -538,8 +618,16 @@ export async function importLutFiles(fileList, { onLut = null, onProgress = null
       } catch (err) {
         errors.push({ file: file.name, message: err?.message || String(err) });
       }
+    } else if (/\.(rar|7z|tar|gz|tgz|bz2)$/i.test(lower)) {
+      errors.push({
+        file: file.name,
+        message: `Tệp "${file.name}" là tệp nén chưa giải nén. Vui lòng giải nén trước rồi chọn tệp .cube bên trong.`
+      });
     } else {
-      errors.push({ file: file.name, message: 'Chỉ hỗ trợ tệp .cube hoặc gói .zip chứa .cube.' });
+      errors.push({
+        file: file.name,
+        message: `Tệp "${file.name}" không phải định dạng .cube. Nếu đây là gói tải về, vui lòng giải nén tệp .zip trước khi nhập.`
+      });
     }
   }
 
@@ -616,10 +704,14 @@ export function extractSampleImageData(source, sampleSize = 64) {
     const tmp = document.createElement('canvas');
     tmp.width = source.width;
     tmp.height = source.height;
-    tmp.getContext('2d').putImageData(source, 0, 0);
-    const small = extractSampleImageData(tmp, sampleSize);
-    tmp.width = tmp.height = 0;
-    return small;
+    try {
+      const tctx = tmp.getContext('2d');
+      if (!tctx) throw new Error('Không tạo được ngữ cảnh canvas tạm.');
+      tctx.putImageData(source, 0, 0);
+      return extractSampleImageData(tmp, sampleSize);
+    } finally {
+      tmp.width = tmp.height = 0;
+    }
   }
 
   const sw = source.naturalWidth || source.videoWidth || source.width;
@@ -633,11 +725,14 @@ export function extractSampleImageData(source, sampleSize = 64) {
   const cv = document.createElement('canvas');
   cv.width = w;
   cv.height = h;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(source, 0, 0, w, h);
-  const imgData = ctx.getImageData(0, 0, w, h);
-  cv.width = cv.height = 0;
-  return imgData;
+  try {
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Không tạo được ngữ cảnh canvas để phân tích ảnh.');
+    ctx.drawImage(source, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  } finally {
+    cv.width = cv.height = 0;
+  }
 }
 
 /**
@@ -877,10 +972,10 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
   const count = sampleImgData.width * sampleImgData.height;
 
   // Ước lượng ánh sáng khí quyển A giống engine.js cho dehaze
-  const dh = (adj.dehaze || 0) / 100;
+  const dh = clamp((Number(adj.dehaze) || 0) / 100, -1, 1);
   let A = [0.85, 0.85, 0.85];
   let dg = 1;
-  if (dh !== 0) {
+  if (dh !== 0 && count > 0) {
     const dk = [];
     for (let i = 0; i < count; i++) {
       const r = px[i * 4] / 255, g = px[i * 4 + 1] / 255, b = px[i * 4 + 2] / 255;
@@ -895,13 +990,13 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
       A[1] += px[p + 1] / 255 / top;
       A[2] += px[p + 2] / 255 / top;
     }
-    A = A.map((v) => clamp(v, 0.35, 1));
+    A = A.map((v) => (Number.isFinite(v) ? clamp(v, 0.35, 1) : 0.85));
     if (dh > 0) {
       let mi = 0, mj = 0;
       for (let i = 0; i < count; i++) {
         const r = px[i * 4] / 255, g = px[i * 4 + 1] / 255, b = px[i * 4 + 2] / 255;
-        const dmin = Math.min(1, r / A[0], g / A[1], b / A[2]);
-        const t = Math.max(1 - 0.6 * dh * dmin, 0.35);
+        const dmin = clamp01(Math.min(r / A[0], g / A[1], b / A[2]));
+        const t = Math.max(1 - 0.55 * dh * dmin, 0.35);
         const jr = clamp01((r - A[0]) / t + A[0]);
         const jg = clamp01((g - A[1]) / t + A[1]);
         const jb = clamp01((b - A[2]) / t + A[2]);
@@ -909,8 +1004,9 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
         mj += luma709(jr, jg, jb);
       }
       mi /= count; mj /= count;
-      if (mi > 0.01 && mi < 0.99 && mj < mi) {
-        dg = clamp(Math.log(mi) / Math.log(Math.max(mj, 1e-4)), 0.45, 1);
+      if (mi > 0.002 && mi < 0.99 && mj < mi) {
+        const ratio = Math.log(mi) / Math.log(Math.max(mj, 1e-4));
+        dg = Number.isFinite(ratio) ? clamp(ratio, 0.45, 1) : 1;
       }
     }
   }
@@ -951,16 +1047,16 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
 
     // Dehaze
     if (dh > 0) {
-      const dmin = Math.min(1, r / A[0], g / A[1], b / A[2]);
-      const t = Math.max(1 - 0.6 * dh * dmin, 0.35);
-      r = Math.pow(clamp01((r - A[0]) / t + A[0]), dg);
-      g = Math.pow(clamp01((g - A[1]) / t + A[1]), dg);
-      b = Math.pow(clamp01((b - A[2]) / t + A[2]), dg);
+      const dmin = clamp01(Math.min(r / A[0], g / A[1], b / A[2]));
+      const t = Math.max(1 - 0.55 * dh * dmin, 0.35);
+      r = clamp01(Math.pow(clamp01((r - A[0]) / t + A[0]), dg));
+      g = clamp01(Math.pow(clamp01((g - A[1]) / t + A[1]), dg));
+      b = clamp01(Math.pow(clamp01((b - A[2]) / t + A[2]), dg));
     } else if (dh < 0) {
-      const t = 1 + 0.6 * dh;
-      r = r * t + A[0] * (1 - t);
-      g = g * t + A[1] * (1 - t);
-      b = b * t + A[2] * (1 - t);
+      const t = clamp(1 + 0.6 * dh, 0.4, 1);
+      r = clamp01(r * t + A[0] * (1 - t));
+      g = clamp01(g * t + A[1] * (1 - t));
+      b = clamp01(b * t + A[2] * (1 - t));
     }
 
     // Không gian tuyến tính: WB + Phơi sáng + Vùng sáng
@@ -1268,11 +1364,74 @@ export async function suggestColorGrades(sourceOrImageData, lutMetas = [], { loa
 }
 
 /* ==========================================================================
-   5. QUẢN LÝ GEMINI API KEY (LOCALSTORAGE) & PHỐI MÀU AI
+   5. QUẢN LÝ GEMINI API KEY, MÔ HÌNH (LOCALSTORAGE) & PHỐI MÀU AI
    ========================================================================== */
 
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-latest'
+]);
+
+const LEGACY_MODEL_STORAGE_KEYS = [
+  'gemini_model',
+  'geminiModel',
+  'lumagrade_model',
+  'ai_model',
+  'lumagrade_ai_model',
+  'google_ai_model'
+];
+
+export function sanitizeApiKey(rawKey) {
+  return String(rawKey || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+}
+
+export function normalizeGeminiModel(rawModel) {
+  return String(rawModel || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^models\//i, '')
+    .trim();
+}
+
+export function isDeprecatedGeminiModel(rawModel) {
+  const norm = normalizeGeminiModel(rawModel).toLowerCase();
+  return !norm || DEPRECATED_GEMINI_MODELS.has(norm);
+}
+
+/**
+ * Tự động kiểm tra localStorage xem có đang kẹt tên mô hình cũ "gemini-2.5-flash" không;
+ * nếu có sẽ xóa / chuyển đổi (migrate) sang mô hình hợp lệ mới (DEFAULT_GEMINI_MODEL).
+ */
+export function migrateLegacyGeminiModel() {
+  try {
+    let migratedFrom = null;
+    const currentRaw = localStorage.getItem(GEMINI_MODEL_STORAGE);
+    if (currentRaw && isDeprecatedGeminiModel(currentRaw)) {
+      migratedFrom = normalizeGeminiModel(currentRaw) || 'gemini-2.5-flash';
+      localStorage.setItem(GEMINI_MODEL_STORAGE, DEFAULT_GEMINI_MODEL);
+    }
+    for (const k of LEGACY_MODEL_STORAGE_KEYS) {
+      const legacyVal = localStorage.getItem(k);
+      if (legacyVal && isDeprecatedGeminiModel(legacyVal)) {
+        migratedFrom = migratedFrom || normalizeGeminiModel(legacyVal) || 'gemini-2.5-flash';
+        localStorage.removeItem(k);
+      }
+    }
+    if (migratedFrom) {
+      return { migrated: true, from: migratedFrom, to: DEFAULT_GEMINI_MODEL };
+    }
+  } catch {
+    // Bỏ qua nếu môi trường chặn localStorage
+  }
+  return { migrated: false, from: null, to: getGeminiModel() };
+}
+
 export function saveGeminiApiKey(apiKey) {
-  const clean = String(apiKey || '').trim();
+  const clean = sanitizeApiKey(apiKey);
   try {
     if (!clean) localStorage.removeItem(GEMINI_KEY_STORAGE);
     else localStorage.setItem(GEMINI_KEY_STORAGE, clean);
@@ -1284,7 +1443,7 @@ export function saveGeminiApiKey(apiKey) {
 
 export function getGeminiApiKey() {
   try {
-    return (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+    return sanitizeApiKey(localStorage.getItem(GEMINI_KEY_STORAGE));
   } catch {
     return '';
   }
@@ -1300,6 +1459,165 @@ export function clearGeminiApiKey() {
 
 export function hasGeminiApiKey() {
   return getGeminiApiKey().length > 0;
+}
+
+export function saveGeminiModel(modelName) {
+  const clean = normalizeGeminiModel(modelName);
+  const next = !clean || isDeprecatedGeminiModel(clean) ? DEFAULT_GEMINI_MODEL : clean;
+  try {
+    localStorage.setItem(GEMINI_MODEL_STORAGE, next);
+    return next;
+  } catch {
+    return next;
+  }
+}
+
+export function getGeminiModel() {
+  try {
+    const stored = normalizeGeminiModel(localStorage.getItem(GEMINI_MODEL_STORAGE));
+    if (!stored || isDeprecatedGeminiModel(stored)) {
+      if (stored && isDeprecatedGeminiModel(stored)) {
+        localStorage.setItem(GEMINI_MODEL_STORAGE, DEFAULT_GEMINI_MODEL);
+      }
+      return DEFAULT_GEMINI_MODEL;
+    }
+    return stored;
+  } catch {
+    return DEFAULT_GEMINI_MODEL;
+  }
+}
+
+export function resetGeminiModel() {
+  return saveGeminiModel(DEFAULT_GEMINI_MODEL);
+}
+
+function redactSecret(text, secret) {
+  const s = String(text || '');
+  if (!secret || secret.length < 6) return s;
+  return s.split(secret).join('[API_KEY]');
+}
+
+function formatGeminiHttpError(status, apiMessage, modelName, apiKey) {
+  const cleanMsg = redactSecret(apiMessage, apiKey).trim();
+  const modelTag = modelName ? ` [mô hình: ${modelName}]` : '';
+  let hint = '';
+
+  if (status === 400) {
+    if (/api[_ ]?key/i.test(cleanMsg)) {
+      hint = 'API Key không đúng định dạng hoặc không hợp lệ.';
+    } else {
+      hint = 'Yêu cầu không hợp lệ hoặc mô hình không hỗ trợ cấu hình hiện tại.';
+    }
+  } else if (status === 401 || status === 403) {
+    hint = 'API Key sai, hết hiệu lực, bị giới hạn tên miền hoặc chưa bật Generative Language API.';
+  } else if (status === 404) {
+    hint = 'Không tìm thấy mô hình này hoặc mô hình không hỗ trợ generateContent. Hãy bấm "Kiểm tra API Key & Tải danh sách mô hình" để chọn mô hình khác.';
+  } else if (status === 429) {
+    hint = 'Vượt hạn mức / hết quota (429). Vui lòng đợi một lúc hoặc chuyển sang mô hình nhẹ hơn.';
+  } else if (status >= 500) {
+    hint = 'Máy chủ Gemini đang bận hoặc tạm thời gặp sự cố. Hãy thử lại sau.';
+  } else {
+    hint = `Lỗi Gemini API (${status}).`;
+  }
+
+  const detail = cleanMsg ? `\nChi tiết từ API: ${cleanMsg}` : '';
+  const err = new Error(`${hint}${modelTag}${detail}`);
+  err.status = status;
+  err.model = modelName || '';
+  err.apiMessage = cleanMsg;
+  return err;
+}
+
+function supportsThinkingLevel(modelName) {
+  const m = normalizeGeminiModel(modelName).toLowerCase();
+  return /^gemini-(3|4|helium|neon|hydrogen)/i.test(m) && !/(image|audio|tts|live|embedding)/i.test(m);
+}
+
+function modelSortScore(modelId) {
+  const m = modelId.toLowerCase();
+  if (m === DEFAULT_GEMINI_MODEL) return 0;
+  if (/^gemini-4-hydrogen/i.test(m)) return 1;
+  if (/^gemini-helium/i.test(m)) return 2;
+  if (/^gemini-4-/i.test(m)) return 3;
+  if (/^gemini-3\.\d+-flash(?!.*image)/i.test(m)) return 4;
+  if (/^gemini-3\./i.test(m)) return 5;
+  if (/^gemini-3-/i.test(m)) return 6;
+  if (/flash/i.test(m)) return 7;
+  return 10;
+}
+
+/**
+ * Kiểm tra API Key và tải danh sách mô hình Gemini đang hoạt động có hỗ trợ generateContent
+ * từ endpoint GET https://generativelanguage.googleapis.com/v1beta/models?key=API_KEY.
+ */
+export async function fetchAvailableGeminiModels(apiKey = getGeminiApiKey(), { signal = null } = {}) {
+  const key = sanitizeApiKey(apiKey || getGeminiApiKey());
+  if (!key) {
+    throw new Error('Vui lòng nhập Gemini API Key trước khi kiểm tra.');
+  }
+
+  const allModels = [];
+  let pageToken = '';
+  let pages = 0;
+
+  try {
+    while (pages < 5) {
+      const qs = new URLSearchParams({ key });
+      if (pageToken) qs.set('pageToken', pageToken);
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?${qs.toString()}`;
+      const res = await fetch(url, { method: 'GET', signal });
+
+      if (!res.ok) {
+        let apiMsg = '';
+        try {
+          const errJson = await res.json();
+          apiMsg = errJson?.error?.message || '';
+        } catch { /* giữ trống */ }
+        throw formatGeminiHttpError(res.status, apiMsg, '', key);
+      }
+
+      const payload = await res.json();
+      if (Array.isArray(payload?.models)) allModels.push(...payload.models);
+      if (payload?.nextPageToken) {
+        pageToken = payload.nextPageToken;
+        pages++;
+      } else {
+        break;
+      }
+    }
+  } catch (err) {
+    if (err?.status) throw err;
+    throw new Error(`Không kết nối được tới Gemini API. Kiểm tra mạng hoặc trình chặn quảng cáo. (${redactSecret(err?.message || err, key)})`);
+  }
+
+  const filtered = [];
+  const seen = new Set();
+  for (const item of allModels) {
+    const id = normalizeGeminiModel(item?.name);
+    if (!id || seen.has(id)) continue;
+    const lower = id.toLowerCase();
+    if (!lower.startsWith('gemini-')) continue;
+    if (isDeprecatedGeminiModel(id)) continue;
+    if (/(embedding|aqa|imagen|veo|tts|native-audio|whisper|robotics|live-|-image(?:-|$))/i.test(lower)) continue;
+    const methods = Array.isArray(item?.supportedGenerationMethods) ? item.supportedGenerationMethods : [];
+    if (!methods.includes('generateContent')) continue;
+
+    seen.add(id);
+    filtered.push({
+      id,
+      displayName: item.displayName || id,
+      description: item.description || ''
+    });
+  }
+
+  filtered.sort((a, b) => {
+    const sa = modelSortScore(a.id);
+    const sb = modelSortScore(b.id);
+    if (sa !== sb) return sa - sb;
+    return a.id.localeCompare(b.id);
+  });
+
+  return filtered;
 }
 
 function stripDataUrlPrefix(base64Str) {
@@ -1324,20 +1642,25 @@ function extractJsonObject(text) {
 
 /**
  * Gửi ảnh xem trước nhỏ + yêu cầu mô tả màu tới Gemini để nhận thông số `adj` chuẩn hóa.
- * Tự động lấy khóa đã lưu trong localStorage nếu không truyền `apiKey`.
+ * Luôn làm sạch API Key, di trú mô hình cũ "gemini-2.5-flash" nếu còn sót, và trả về tên mô hình thực tế đã gọi.
  */
 export async function requestAiColorGrade(
   previewBase64,
   promptText,
   apiKey = getGeminiApiKey(),
-  { model = 'gemini-4-hydrogen', availableLuts = [], imageFingerprint = null, signal = null } = {}
+  { model = getGeminiModel(), availableLuts = [], imageFingerprint = null, signal = null } = {}
 ) {
-  const key = String(apiKey || getGeminiApiKey() || '').trim();
+  const key = sanitizeApiKey(apiKey || getGeminiApiKey());
   if (!key) {
     throw new Error('Chưa có Gemini API Key. Vui lòng nhập và lưu khóa API trước khi dùng phối màu AI.');
   }
   if (!previewBase64) {
     throw new Error('Thiếu ảnh xem trước để gửi phân tích màu.');
+  }
+
+  let activeModel = normalizeGeminiModel(model || getGeminiModel());
+  if (!activeModel || isDeprecatedGeminiModel(activeModel)) {
+    activeModel = saveGeminiModel(DEFAULT_GEMINI_MODEL);
   }
 
   const { mimeType, data } = stripDataUrlPrefix(previewBase64);
@@ -1362,56 +1685,88 @@ export async function requestAiColorGrade(
   ].join('\n');
 
   const userPrompt = `${(promptText || 'Phối màu hài hòa, tự nhiên và có chiều sâu cho bức ảnh này.').trim()}${fpContext}${lutContext}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent?key=${encodeURIComponent(key)}`;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-      contents: [{
-        role: 'user',
-        parts: [
-          { inlineData: { mimeType, data } },
-          { text: userPrompt }
-        ]
-      }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: 'LOW' }
+  const postGenerate = async (useThinkingConfig) => {
+    const generationConfig = { responseMimeType: 'application/json' };
+    if (useThinkingConfig) {
+      generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+    }
+    return await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType, data } },
+            { text: userPrompt }
+          ]
+        }],
+        generationConfig
+      })
+    });
+  };
+
+  let res;
+  try {
+    const tryThinking = supportsThinkingLevel(activeModel);
+    res = await postGenerate(tryThinking);
+    // Nếu mô hình không hỗ trợ thinkingConfig/thinkingLevel -> tự thử lại 1 lần không kèm trường này
+    if (!res.ok && res.status === 400 && tryThinking) {
+      const cloned = res.clone();
+      const errBody = await cloned.json().catch(() => null);
+      const msg = errBody?.error?.message || '';
+      if (/thinking|unknown name|invalid json payload/i.test(msg)) {
+        res = await postGenerate(false);
       }
-    })
-  });
+    }
+  } catch (err) {
+    throw new Error(`Không kết nối được tới Gemini API [mô hình: ${activeModel}]. Kiểm tra mạng và thử lại. (${redactSecret(err?.message || err, key)})`);
+  }
 
   if (!res.ok) {
-    let errMsg = `Lỗi Gemini API (${res.status})`;
+    let apiMsg = '';
     try {
       const errJson = await res.json();
-      if (errJson?.error?.message) errMsg = errJson.error.message;
-    } catch { /* giữ errMsg mặc định */ }
-    throw new Error(errMsg);
+      apiMsg = errJson?.error?.message || '';
+    } catch { /* giữ trống */ }
+    throw formatGeminiHttpError(res.status, apiMsg, activeModel, key);
   }
 
   const payload = await res.json();
-  const rawText = payload?.candidates?.[0]?.content?.parts
+  const candidate = payload?.candidates?.[0];
+  const rawText = candidate?.content?.parts
     ?.filter((p) => !p.thought)
     .map((p) => p.text || '')
     .join('') || '';
-  if (!rawText) throw new Error('Gemini không trả về dữ liệu phối màu.');
+  if (!rawText) {
+    const blockReason = payload?.promptFeedback?.blockReason;
+    const finishReason = candidate?.finishReason;
+    if (blockReason) {
+      throw new Error(`Gemini từ chối yêu cầu (${blockReason}) [mô hình: ${activeModel}].`);
+    }
+    if (finishReason && finishReason !== 'STOP') {
+      throw new Error(`Gemini dừng trả lời (${finishReason}) [mô hình: ${activeModel}].`);
+    }
+    throw new Error(`Gemini không trả về dữ liệu phối màu [mô hình: ${activeModel}].`);
+  }
 
   const parsed = extractJsonObject(rawText);
   const rawAdj = parsed?.adj && typeof parsed.adj === 'object' ? parsed.adj : parsed;
   const cleanAdj = sanitizeAdj(rawAdj);
 
   // Đảm bảo lutId do AI trả về tồn tại trong danh sách LUT hiện có
-  if (cleanAdj.lutId && availableLuts.length > 0 && !availableLuts.some((l) => l.id === cleanAdj.lutId)) {
+  if (cleanAdj.lutId && (!Array.isArray(availableLuts) || !availableLuts.some((l) => l.id === cleanAdj.lutId))) {
     cleanAdj.lutId = null;
   }
 
   return {
     adj: cleanAdj,
     note: typeof parsed?.note === 'string' ? parsed.note.trim() : '',
+    model: activeModel,
     raw: parsed
   };
 }

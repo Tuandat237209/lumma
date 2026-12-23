@@ -20,8 +20,14 @@ uniform float u_flip,u_ex,u_con,u_hi,u_sh,u_wh,u_bl,u_tmp,u_tnt,u_vib,u_sat,u_cl
 const vec3 LW=vec3(.2126,.7152,.0722);
 const float C[8]=float[8](0.,.0833,.1667,.3333,.5,.6667,.75,.8333);
 float lum(vec3 c){return dot(c,LW);}
-// pow an toan: tranh NaN/undefined khi kenh = 0 tren GPU di dong
-vec3 safePow(vec3 v,vec3 e){return pow(max(v,vec3(1e-7)),e)*step(vec3(1e-7),v);}
+// pow an toan: tranh NaN/undefined khi kenh <= 0 tren GPU di dong
+vec3 safePow(vec3 v,vec3 e){
+  vec3 sv=max(v,vec3(0.));
+  vec3 se=max(e,vec3(1e-4));
+  vec3 m=step(vec3(1e-7),sv);
+  vec3 p=pow(max(sv,vec3(1e-7)),se)*m;
+  return vec3(isnan(p.r)||isinf(p.r)?0.:p.r,isnan(p.g)||isinf(p.g)?0.:p.g,isnan(p.b)||isinf(p.b)?0.:p.b);
+}
 vec3 toHsl(vec3 c){
   float mx=max(c.r,max(c.g,c.b)),mn=min(c.r,min(c.g,c.b)),l=(mx+mn)*.5,d=mx-mn,h=0.,s=0.;
   if(d>1e-4){s=min(1.,d/(1.-abs(2.*l-1.)+1e-4));
@@ -36,26 +42,34 @@ void main(){
   vec2 d=q-.5;if(u_flip>.5)d.x=-d.x;
   vec2 s=vec2(u_rot.x*d.x+u_rot.y*d.y,-u_rot.y*d.x+u_rot.x*d.y)+.5;
   vec2 px=fwidth(s);
-  vec3 c=texture(u_img,s).rgb;
+  vec3 c=clamp(texture(u_img,s).rgb,0.,1.);
   float L0=lum(c),dt=0.;
   // chi tiet: cong sai khac do sang, giu nguyen mau
   if(u_shp>0.){
     vec3 n=texture(u_img,s+vec2(px.x,0.)).rgb+texture(u_img,s-vec2(px.x,0.)).rgb+texture(u_img,s+vec2(0.,px.y)).rgb+texture(u_img,s-vec2(0.,px.y)).rgb;
     dt+=(L0-lum(n*.25))*u_shp*1.8;}
   if(u_cla!=0.){
-    float lb=max(log2(max(u_sz.x,u_sz.y)/110.),0.),m=1.-(2.*L0-1.)*(2.*L0-1.);
+    float lb=max(log2(max(max(u_sz.x,u_sz.y),1.)/110.),0.),m=1.-(2.*L0-1.)*(2.*L0-1.);
     dt+=(L0-lum(textureLod(u_img,s,lb).rgb))*u_cla*m*1.4;}
-  // dehaze: J=(I-A)/max(t,t0)+A, t=1-w*dark(I/A); gamma u_dg (tinh tren CPU) giu do sang trung binh nen anh khong toi den
-  if(u_dh>0.){
-    float dk=min(1.,min(c.r/u_A.r,min(c.g/u_A.g,c.b/u_A.b)));
-    float t=max(1.-.6*u_dh*dk,.35);
-    c=safePow(clamp((c-u_A)/t+u_A,0.,1.),vec3(u_dg));
-  }else if(u_dh<0.){float t=1.+.6*u_dh;c=c*t+u_A*(1.-t);}
-  c+=dt;
+  // dehaze: chong chia 0, chong NaN/am, clamp [0,1] truoc & sau bu gamma de anh khong toi den
+  vec3 safeA=clamp(vec3(isnan(u_A.r)?.85:u_A.r,isnan(u_A.g)?.85:u_A.g,isnan(u_A.b)?.85:u_A.b),vec3(.35),vec3(1.));
+  float dh=isnan(u_dh)?0.:clamp(u_dh,-1.,1.);
+  float dg=isnan(u_dg)?1.:clamp(u_dg,.45,1.);
+  if(dh>0.){
+    float dk=clamp(min(c.r/safeA.r,min(c.g/safeA.g,c.b/safeA.b)),0.,1.);
+    float t=max(1.-.55*dh*dk,.35);
+    vec3 dehazed=clamp((c-safeA)/t+safeA,0.,1.);
+    c=clamp(safePow(dehazed,vec3(dg)),0.,1.);
+  }else if(dh<0.){
+    float t=clamp(1.+.6*dh,.4,1.);
+    c=clamp(c*t+safeA*(1.-t),0.,1.);
+  }
+  c=clamp(c+dt,0.,1.);
   // anh sang tuyen tinh: can bang trang + phoi sang
   c=safePow(c,vec3(2.2));
-  vec3 wb=vec3(1.+.25*u_tmp+.1*u_tnt,1.-.2*u_tnt,1.-.25*u_tmp+.1*u_tnt);wb/=lum(wb);
-  c*=wb*exp2(u_ex*2.);
+  vec3 wb=max(vec3(1.+.25*u_tmp+.1*u_tnt,1.-.2*u_tnt,1.-.25*u_tmp+.1*u_tnt),vec3(.05));
+  wb/=max(lum(wb),1e-4);
+  c*=wb*exp2(clamp(u_ex,-1.,1.)*2.);
   // cuu vung sang trong khong gian tuyen tinh (xu ly duoc ca gia tri > 1 do phoi sang): giu nguyen duoi 0.35
   float linL=lum(c);
   if(u_hi<0.){
@@ -65,7 +79,7 @@ void main(){
   }else if(u_hi>0.){c*=1.+u_hi*.6*smoothstep(.2,.9,linL);}
   // nen mem chong chay gat khi tang phoi sang
   if(u_ex>0.){
-    float knee=1.-.2*u_ex,r=1.-knee;
+    float knee=1.-.2*u_ex,r=max(1.-knee,1e-4);
     vec3 ov=max(c-knee,0.);
     c=min(c,vec3(knee))+(r*ov)/(r+ov);
   }
@@ -74,7 +88,7 @@ void main(){
   float l=lum(c);
   c*=1.+u_sh*mix(.7,1.2,step(0.,u_sh))*smoothstep(0.,.12,l)*(1.-smoothstep(.15,.65,l));
   c*=1.+u_wh*.3*smoothstep(.7,1.1,l);
-  float bp=-u_bl*.12;c=(c-bp)/(1.-bp);
+  float bp=-u_bl*.12;c=(c-bp)/max(1.-bp,1e-4);
   c=clamp(c,0.,1.);
   c=u_con>0.?mix(c,c*c*(3.-2.*c),u_con*.85):.5+(c-.5)*(1.+.6*u_con);
   c=c*(1.-.22*u_fad)+.22*u_fad;
@@ -87,15 +101,15 @@ void main(){
   // HSL 8 dai: noi suy tuyen tinh giua cac tam dai; bao ve hai dau den/trang
   if(u_hslOn>.5){
     vec3 h=toHsl(c),P=vec3(0.);
-    for(int i=0;i<8;i++){float a=C[i],b=i<7?C[i+1]:1.;if(h.x>=a&&h.x<b)P=mix(u_hsl[i],u_hsl[(i+1)%8],(h.x-a)/(b-a));}
+    for(int i=0;i<8;i++){float a=C[i],b=i<7?C[i+1]:1.;if(h.x>=a&&h.x<b)P=mix(u_hsl[i],u_hsl[(i+1)%8],(h.x-a)/max(b-a,1e-4));}
     float k=smoothstep(.04,.25,h.y)*smoothstep(.02,.12,h.z);
     float lRoll=4.*h.z*(1.-h.z);
     h.x=fract(h.x+P.x*.08*k);h.y=clamp(h.y*(1.+P.y*k),0.,1.);h.z=clamp(h.z+P.z*.25*k*lRoll,0.,1.);
     c=fromHsl(h);}
   // 3D LUT (bu nua texel de noi suy chinh xac o mep)
   if(u_lutI>0.){
-    vec3 lc=clamp((c-u_dmin)*u_dsc,0.,1.)*((u_lutN-1.)/u_lutN)+.5/u_lutN;
-    c=mix(c,texture(u_lut,lc).rgb,u_lutI);}
+    vec3 lc=clamp((c-u_dmin)*u_dsc,0.,1.)*((u_lutN-1.)/max(u_lutN,1.))+.5/max(u_lutN,1.);
+    c=mix(c,clamp(texture(u_lut,lc).rgb,0.,1.),u_lutI);}
   // vignette theo khung hinh + hat phim
   float v=smoothstep(.45,1.35,length(d*2.));
   c=u_vig<0.?c*(1.+u_vig*v*.85):mix(c,vec3(1.),u_vig*v*.6);
@@ -113,10 +127,12 @@ const MAP={u_ex:'exposure',u_con:'contrast',u_hi:'highlights',u_sh:'shadows',u_w
 export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,loseContextOnDestroy=false,keepSource=true,onContextRestored=null}={}){
   const gl=canvas.getContext('webgl2',{antialias:false,preserveDrawingBuffer,powerPreference:'high-performance'});
   if(!gl)throw new Error('WebGL2 không khả dụng');
-  const HS=128,hPx=new Uint8Array(HS*HS*4),U={};
+  const HS=128;
+  let hPx=new Uint8Array(HS*HS*4);
+  const U={};
   let pg,vbo,dummy,hTex,hFbo;
-  let tex=null,lutTex=null,lut=null,lutRec=null,last=null,W=1,H=1,A=[1,1,1],thumb=null,vp=[0,0,1,1],dgKey=null,dgVal=1,srcKeep=null;
-  const cv2=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
+  let tex=null,lutTex=null,lut=null,lutRec=null,last=null,W=1,H=1,A=[.85,.85,.85],thumb=null,vp=[0,0,1,1],dgKey=null,dgVal=1,srcKeep=null;
+  const cv2=(w,h)=>{const c=document.createElement('canvas');c.width=Math.max(1,w);c.height=Math.max(1,h);return c};
   const free=c=>{if(c)c.width=c.height=0};   // trả backing store của canvas 2D tạm
 
   const shader=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
@@ -155,7 +171,7 @@ export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,lo
   // rồi dựng lại chương trình, LUT, texture nguồn (từ bản sao giữ lại) và vẽ lại khung cuối.
   const onLost=e=>e.preventDefault();
   const onRestored=()=>{
-    tex=null;lutTex=null;hTex=hFbo=null;
+    tex=null;lutTex=null;hTex=hFbo=null;dgKey=null;
     initGL();buildLut();
     if(srcKeep)uploadTex(srcKeep);
     if(last)draw(last);
@@ -165,21 +181,31 @@ export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,lo
   canvas.addEventListener('webglcontextrestored',onRestored,false);
   initGL();
 
-  // Gamma bù sáng cho dehaze: pow(J,g) có độ sáng trung bình = ảnh gốc, giữ nguyên điểm đen/trắng (công thức khớp shader)
+  // Gamma bù sáng cho dehaze: pow(J,g) giữ độ sáng trung bình, chống chia 0 và chống NaN
   const dgamma=d=>{
-    if(d<=0||!thumb)return 1;
-    let mi=0,mj=0;
+    if(!Number.isFinite(d)||d<=0||!thumb)return 1;
+    const safeDh=Math.min(1,Math.max(0,d));
+    const aR=Math.min(1,Math.max(.35,Number.isFinite(A[0])?A[0]:.85));
+    const aG=Math.min(1,Math.max(.35,Number.isFinite(A[1])?A[1]:.85));
+    const aB=Math.min(1,Math.max(.35,Number.isFinite(A[2])?A[2]:.85));
+    let mi=0,mj=0,cnt=0;
     for(let i=0;i<1024;i++){
-      const c=[thumb[i*3],thumb[i*3+1],thumb[i*3+2]];
-      const dk=Math.min(1,c[0]/A[0],c[1]/A[1],c[2]/A[2]);
-      const t=Math.max(1-.6*d*dk,.35);
-      const J=c.map((x,k)=>Math.min(1,Math.max(0,(x-A[k])/t+A[k])));
-      mi+=.2126*c[0]+.7152*c[1]+.0722*c[2];
-      mj+=.2126*J[0]+.7152*J[1]+.0722*J[2];
+      const r=thumb[i*3],g=thumb[i*3+1],b=thumb[i*3+2];
+      if(!Number.isFinite(r)||!Number.isFinite(g)||!Number.isFinite(b))continue;
+      const dk=Math.min(1,Math.max(0,Math.min(r/aR,g/aG,b/aB)));
+      const t=Math.max(1-.55*safeDh*dk,.35);
+      const jr=Math.min(1,Math.max(0,(r-aR)/t+aR));
+      const jg=Math.min(1,Math.max(0,(g-aG)/t+aG));
+      const jb=Math.min(1,Math.max(0,(b-aB)/t+aB));
+      mi+=.2126*r+.7152*g+.0722*b;
+      mj+=.2126*jr+.7152*jg+.0722*jb;
+      cnt++;
     }
-    mi/=1024;mj/=1024;
-    if(mi<=.01||mi>=.99||mj>=mi)return 1;
-    return Math.min(1,Math.max(.45,Math.log(mi)/Math.log(Math.max(mj,1e-4))));
+    if(!cnt)return 1;
+    mi/=cnt;mj/=cnt;
+    if(mi<=.002||mi>=.99||mj>=mi)return 1;
+    const ratio=Math.log(mi)/Math.log(Math.max(mj,1e-4));
+    return Number.isFinite(ratio)?Math.min(1,Math.max(.45,ratio)):1;
   };
 
   function uploadTex(src){
@@ -192,64 +218,85 @@ export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,lo
   }
 
   function setSourceImage(img){
-    if(gl.isContextLost())return;
-    let w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;
-    const maxGpu=Math.min(maxSize,gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+    if(!img||gl.isContextLost())return false;
+    let w=img.naturalWidth||img.width||0,h=img.naturalHeight||img.height||0;
+    if(w<=0||h<=0)return false;
+    const maxGpu=Math.max(1,Math.min(maxSize,gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)));
     const k=Math.min(1,maxGpu/Math.max(w,h));
     let src=img,own=null;                       // own: canvas do engine tạo, cần giải phóng/giữ lại
-    if(k<1||keepSource){
-      w=Math.round(w*k);h=Math.round(h*k);own=src=cv2(w,h);
-      const x=own.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(img,0,0,w,h);
+    let tc=null;
+    try{
+      if(k<1||keepSource){
+        w=Math.max(1,Math.round(w*k));h=Math.max(1,Math.round(h*k));own=src=cv2(w,h);
+        const x=own.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(img,0,0,w,h);
+      }
+      uploadTex(src);
+      // Mẫu 32×32: ánh sáng khí quyển A (trung bình 1% điểm có kênh tối sáng nhất) + điểm mẫu để cân độ sáng
+      tc=cv2(32,32);
+      const t=tc.getContext('2d',{willReadFrequently:true});
+      t.drawImage(src,0,0,32,32);
+      const p=t.getImageData(0,0,32,32).data,dk=[];
+      const nextThumb=new Float32Array(3072);
+      for(let i=0;i<1024;i++){
+        for(let c=0;c<3;c++)nextThumb[i*3+c]=Math.min(1,Math.max(0,p[i*4+c]/255));
+        dk.push([Math.min(nextThumb[i*3],nextThumb[i*3+1],nextThumb[i*3+2]),i]);
+      }
+      dk.sort((a,b)=>b[0]-a[0]);
+      const nextA=[0,0,0];
+      for(let j=0;j<10;j++)for(let c=0;c<3;c++)nextA[c]+=nextThumb[dk[j][1]*3+c]/10;
+      A=nextA.map(x=>Number.isFinite(x)?Math.min(1,Math.max(.35,x)):.85);
+      thumb=nextThumb;
+      if(keepSource){free(srcKeep);srcKeep=own;own=null;}
+      dgKey=null;W=w;H=h;if(last)draw(last);
+      return true;
+    }finally{
+      free(tc);
+      free(own);
     }
-    uploadTex(src);
-    // Mẫu 32×32: ánh sáng khí quyển A (trung bình 1% điểm có kênh tối sáng nhất) + điểm mẫu để cân độ sáng
-    const tc=cv2(32,32),t=tc.getContext('2d',{willReadFrequently:true});
-    t.drawImage(src,0,0,32,32);
-    const p=t.getImageData(0,0,32,32).data,dk=[];
-    free(tc);
-    thumb=new Float32Array(3072);
-    for(let i=0;i<1024;i++){for(let c=0;c<3;c++)thumb[i*3+c]=p[i*4+c]/255;dk.push([Math.min(thumb[i*3],thumb[i*3+1],thumb[i*3+2]),i])}
-    dk.sort((a,b)=>b[0]-a[0]);A=[0,0,0];
-    for(let j=0;j<10;j++)for(let c=0;c<3;c++)A[c]+=thumb[dk[j][1]*3+c]/10;
-    A=A.map(x=>Math.min(1,Math.max(.35,x)));
-    if(keepSource){free(srcKeep);srcKeep=own}else free(own);   // ảnh cũ được trả lại, không tích tụ
-    dgKey=null;W=w;H=h;if(last)draw(last);
   }
 
   // rec: {size, data:Float32Array RGB(A) R chạy nhanh nhất, domainMin, domainMax}; null = gỡ LUT
   function buildLut(){
     if(lutTex&&lutTex!==dummy)gl.deleteTexture(lutTex);
     lutTex=dummy;lut=null;
-    if(lutRec&&lutRec.data){const n=lutRec.size;lutTex=tex3(n,lutRec.data,lutRec.data.length/(n*n*n));
-      lut={n,min:lutRec.domainMin||[0,0,0],max:lutRec.domainMax||[1,1,1]}}
+    if(lutRec&&lutRec.data){
+      const n=Math.round(lutRec.size||0);
+      const ch=n>0?Math.round(lutRec.data.length/(n*n*n)):0;
+      if(n>=2&&(ch===3||ch===4)){
+        lutTex=tex3(n,lutRec.data,ch);
+        lut={n,min:lutRec.domainMin||[0,0,0],max:lutRec.domainMax||[1,1,1]};
+      }
+    }
   }
   function setLut(rec){lutRec=rec||null;buildLut();if(last)draw(last)}
 
   function draw(a){
-    last=a;if(!tex||gl.isContextLost())return;
-    const cw=gl.drawingBufferWidth,ch=gl.drawingBufferHeight;if(!cw||!ch)return;   // kích thước thật của bộ đệm vẽ
-    const v=(k,d=0)=>a[k]??d;
-    const rot=((v('rotation')%360)+360)%360,ar=rot%180?H/W:W/H,vw=Math.min(cw,ch*ar),vh=vw/ar;
+    last=a||{};if(!tex||gl.isContextLost())return false;
+    const cw=gl.drawingBufferWidth,ch=gl.drawingBufferHeight;if(cw<=0||ch<=0)return false;   // kích thước thật của bộ đệm vẽ
+    const num=(k,d=0)=>{const x=last[k]===undefined||last[k]===null?d:Number(last[k]);return Number.isFinite(x)?x:d};
+    const rot=((num('rotation')%360)+360)%360,ar=rot%180?H/W:W/H,vw=Math.min(cw,ch*ar),vh=vw/ar;
     vp=[Math.round((cw-vw)/2),Math.round((ch-vh)/2),Math.max(1,Math.round(vw)),Math.max(1,Math.round(vh))];
     gl.viewport(0,0,cw,ch);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.viewport(...vp);
     const r=rot*Math.PI/180;
     gl.uniform2f(U.u_rot,Math.round(Math.cos(r)),Math.round(Math.sin(r)));
-    gl.uniform2f(U.u_sz,W,H);gl.uniform1f(U.u_flip,v('flipH')?1:0);
-    for(const u in MAP)gl.uniform1f(U[u],v(MAP[u])/100);
-    const dh=v('dehaze')/100;if(dh!==dgKey){dgKey=dh;dgVal=dgamma(dh)}
-    gl.uniform1f(U.u_dg,dgVal);gl.uniform3fv(U.u_A,A);
-    const hs=a.hsl,on=!!hs&&hs.some(x=>x);gl.uniform1f(U.u_hslOn,on?1:0);
-    if(on)gl.uniform3fv(U.u_hsl,Float32Array.from({length:24},(_,i)=>(hs[i]||0)/100));
-    const li=lut&&a.lutId?v('lutIntensity',100)/100:0;gl.uniform1f(U.u_lutI,li);
+    gl.uniform2f(U.u_sz,Math.max(1,W),Math.max(1,H));gl.uniform1f(U.u_flip,last.flipH?1:0);
+    for(const u in MAP)gl.uniform1f(U[u],num(MAP[u])/100);
+    const dh=Math.min(1,Math.max(-1,num('dehaze')/100));if(dh!==dgKey){dgKey=dh;dgVal=dgamma(dh)}
+    gl.uniform1f(U.u_dg,Number.isFinite(dgVal)?dgVal:1);gl.uniform3fv(U.u_A,A);
+    const hs=last.hsl,on=Array.isArray(hs)&&hs.some(x=>Number.isFinite(+x)&&+x!==0);gl.uniform1f(U.u_hslOn,on?1:0);
+    if(on)gl.uniform3fv(U.u_hsl,Float32Array.from({length:24},(_,i)=>{const x=Number(hs[i]);return Number.isFinite(x)?Math.min(1,Math.max(-1,x/100)):0}));
+    const li=lut&&last.lutId?Math.min(1,Math.max(0,num('lutIntensity',100)/100)):0;gl.uniform1f(U.u_lutI,li);
     if(li>0){gl.uniform1f(U.u_lutN,lut.n);gl.uniform3fv(U.u_dmin,lut.min);
-      gl.uniform3fv(U.u_dsc,lut.max.map((m,i)=>1/((m-lut.min[i])||1)))}
+      gl.uniform3fv(U.u_dsc,lut.max.map((m,i)=>{const span=m-lut.min[i];return Number.isFinite(span)&&Math.abs(span)>1e-6?1/span:1}))}
     gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
     gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,lutTex);
     gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    return true;
   }
 
   // w,h = kích thước CSS của khung chứa; canvas nhận ×DPR (tối đa 2) để nhẹ trên di động
   function resizeViewport(w,h){
+    if(w<=0||h<=0)return;
     const d=Math.min(window.devicePixelRatio||1,2);
     canvas.width=Math.max(1,Math.round(w*d));canvas.height=Math.max(1,Math.round(h*d));
     if(last)draw(last);
@@ -257,39 +304,60 @@ export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,lo
 
   // Vẽ lại cùng uniform của khung gần nhất vào FBO 128×128 rồi đọc — nhẹ, không đụng canvas hiển thị
   function getHistogramData(){
-    if(!tex||!last||gl.isContextLost())return null;
+    if(!tex||!last||!hPx||gl.isContextLost())return null;
     gl.bindFramebuffer(gl.FRAMEBUFFER,hFbo);gl.viewport(0,0,HS,HS);
-    gl.uniform1f(U.u_shp,0);                    // sharpen phụ thuộc pixel màn hình → bỏ ở lưới 128×128 (draw() sau sẽ đặt lại)
+    gl.uniform1f(U.u_shp,0);                    // sharpen phụ thuộc pixel màn hình → bỏ ở lưới 128×128
     gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
     gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,lutTex);
     gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
     gl.readPixels(0,0,HS,HS,gl.RGBA,gl.UNSIGNED_BYTE,hPx);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    const prevShp=Number(last.sharpness);
+    gl.uniform1f(U.u_shp,Number.isFinite(prevShp)?prevShp/100:0);
     const R=new Uint32Array(256),G=new Uint32Array(256),B=new Uint32Array(256),L=new Uint32Array(256);
     for(let i=0;i<hPx.length;i+=4){const r=hPx[i],g=hPx[i+1],b=hPx[i+2];R[r]++;G[g]++;B[b]++;L[Math.round(.2126*r+.7152*g+.0722*b)]++}
     return{luma:L,r:R,g:G,b:B};
   }
 
+  function getState(){
+    const lost=gl.isContextLost();
+    const vpDims=lost?[0,0]:gl.getParameter(gl.MAX_VIEWPORT_DIMS)||[0,0];
+    return{
+      contextLost:lost,
+      hasTexture:!!tex,
+      width:gl.drawingBufferWidth||0,
+      height:gl.drawingBufferHeight||0,
+      maxTextureSize:lost?0:(gl.getParameter(gl.MAX_TEXTURE_SIZE)||0),
+      maxRenderbufferSize:lost?0:(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)||0),
+      maxViewportWidth:vpDims[0]||0,
+      maxViewportHeight:vpDims[1]||0
+    };
+  }
+
   function destroy(){
     canvas.removeEventListener('webglcontextlost',onLost);canvas.removeEventListener('webglcontextrestored',onRestored);
     if(!gl.isContextLost()){
+      gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,null);
+      gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.bindBuffer(gl.ARRAY_BUFFER,null);
       if(tex)gl.deleteTexture(tex);
       if(lutTex&&lutTex!==dummy)gl.deleteTexture(lutTex);
       gl.deleteTexture(dummy);gl.deleteTexture(hTex);gl.deleteFramebuffer(hFbo);gl.deleteBuffer(vbo);gl.deleteProgram(pg);
       if(loseContextOnDestroy)gl.getExtension('WEBGL_lose_context')?.loseContext();   // khóa canvas: chỉ dùng cho canvas ẩn 1 lần
     }
-    free(srcKeep);srcKeep=null;tex=lutTex=lut=lutRec=last=thumb=null;
+    free(srcKeep);srcKeep=null;tex=lutTex=lut=lutRec=last=thumb=hPx=null;
   }
 
-  return{setSourceImage,setLut,renderFrame:draw,resizeViewport,getHistogramData,destroy};
+  return{setSourceImage,setLut,renderFrame:draw,resizeViewport,getHistogramData,getState,destroy};
 }
 
 // Hàm export theo hợp đồng (engine mặc định dùng cho app.js)
 let cur=null;
 export const initEngine=(canvas,opts)=>{cur?.destroy();return(cur=createEngine(canvas,opts))};   // dọn bản cũ để không rò rỉ context
-export const setSourceImage=i=>cur?.setSourceImage(i);
+export const setSourceImage=i=>cur?cur.setSourceImage(i):false;
 export const setLut=r=>cur?.setLut(r);
-export const renderFrame=a=>cur?.renderFrame(a);
+export const renderFrame=a=>cur?cur.renderFrame(a):false;
 export const resizeViewport=(w,h)=>cur?.resizeViewport(w,h);
 export const getHistogramData=()=>cur?.getHistogramData();
+export const getEngineState=()=>cur?.getState()||null;
 export const destroyEngine=()=>{cur?.destroy();cur=null};

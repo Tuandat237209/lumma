@@ -8,6 +8,9 @@ export const LUT_DB_VERSION = 1;
 export const DRAFT_DB_NAME = 'Draft_Workspace_DB';
 export const DRAFT_DB_VERSION = 1;
 export const LUT_TARGET_SIZE = 17;
+export const MAX_DRAFTS_DEFAULT = 12;
+export const DRAFT_PREVIEW_MAX_EDGE = 1800;
+export const DRAFT_PREVIEW_QUALITY = 0.82;
 
 const STORE_LUT_META = 'lut_meta';
 const STORE_LUT_DATA = 'lut_data';
@@ -208,8 +211,11 @@ function cleanLutName(rawName) {
  * Phân tích nội dung văn bản tệp .cube (hỗ trợ cả 3D LUT và 1D LUT) và nén chuẩn hóa về 17×17×17.
  */
 export function parseCubeText(text, fallbackName = 'LUT') {
-  if (typeof text !== 'string' || !text.trim()) {
+  if (typeof text !== 'string' || !text.replace(/\uFEFF/g, '').trim()) {
     throw new Error('Nội dung tệp .cube trống.');
+  }
+  if (text.startsWith('PK\x03\x04') || text.startsWith('PK\x05\x06') || text.startsWith('Rar!') || text.startsWith('7z\xBC\xAF')) {
+    throw new Error('Tệp này thực chất là tệp nén (.zip/.rar/.7z). Vui lòng giải nén trước khi nhập tệp .cube.');
   }
 
   let title = '';
@@ -220,36 +226,43 @@ export function parseCubeText(text, fallbackName = 'LUT') {
   let raw = null;
   let ptr = 0;
 
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const lines = text.replace(/\uFEFF/g, '').split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i++) {
-    let line = lines[i];
+    let line = lines[i].replace(/\uFEFF/g, '');
     const hashIdx = line.indexOf('#');
     if (hashIdx !== -1) line = line.slice(0, hashIdx);
     line = line.trim();
     if (!line) continue;
 
     const c0 = line.charCodeAt(0);
-    // Dòng bắt đầu bằng chữ cái -> từ khóa tiêu đề
+    // Dòng bắt đầu bằng chữ cái -> từ khóa tiêu đề (không phân biệt hoa thường)
     if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
-      const sp = line.search(/\s/);
-      const key = (sp === -1 ? line : line.slice(0, sp)).toUpperCase();
-      const val = sp === -1 ? '' : line.slice(sp + 1).trim();
+      const m = /^([A-Za-z0-9_]+)\s*=?\s*(.*)$/.exec(line);
+      const key = m ? m[1].toUpperCase() : line.toUpperCase();
+      const val = m ? m[2].trim() : '';
 
       if (key === 'TITLE') {
         title = val.replace(/^["']|["']$/g, '').trim();
       } else if (key === 'LUT_3D_SIZE') {
-        size3D = parseInt(val, 10);
-        if (!Number.isFinite(size3D) || size3D < 2 || size3D > 129) {
+        const parsed = /^\d+$/.test(val) ? parseInt(val, 10) : NaN;
+        if (!Number.isFinite(parsed) || parsed < 2 || parsed > 129) {
           throw new Error(`Kích thước LUT_3D_SIZE không hợp lệ: ${val}`);
         }
+        size3D = parsed;
+        size1D = 0;
         raw = new Float32Array(size3D * size3D * size3D * 3);
+        ptr = 0;
       } else if (key === 'LUT_1D_SIZE') {
-        size1D = parseInt(val, 10);
-        if (!Number.isFinite(size1D) || size1D < 2 || size1D > 65536) {
+        const parsed = /^\d+$/.test(val) ? parseInt(val, 10) : NaN;
+        if (!Number.isFinite(parsed) || parsed < 2 || parsed > 65536) {
           throw new Error(`Kích thước LUT_1D_SIZE không hợp lệ: ${val}`);
         }
-        raw = new Float32Array(size1D * 3);
+        if (size3D === 0) {
+          size1D = parsed;
+          raw = new Float32Array(size1D * 3);
+          ptr = 0;
+        }
       } else if (key === 'DOMAIN_MIN') {
         const p = val.split(/\s+/).map(Number);
         if (p.length >= 3 && p.every(Number.isFinite)) domainMin = [p[0], p[1], p[2]];
@@ -477,20 +490,67 @@ export async function createThumbnailBlob(source, maxEdge = 240, quality = 0.78)
   const cv = document.createElement('canvas');
   cv.width = w;
   cv.height = h;
-  const ctx = cv.getContext('2d');
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(source, 0, 0, w, h);
+  try {
+    const ctx = cv.getContext('2d');
+    if (!ctx) return null;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, w, h);
 
-  const blob = await new Promise((resolve) => {
-    cv.toBlob((b) => {
-      if (b) return resolve(b);
-      cv.toBlob((jb) => resolve(jb || null), 'image/jpeg', quality);
-    }, 'image/webp', quality);
-  });
+    return await new Promise((resolve) => {
+      cv.toBlob((b) => {
+        if (b && b.size > 0) return resolve(b);
+        cv.toBlob((jb) => resolve(jb && jb.size > 0 ? jb : null), 'image/jpeg', quality);
+      }, 'image/webp', quality);
+    });
+  } finally {
+    // Giải phóng ngay bộ đệm canvas tạm
+    cv.width = cv.height = 0;
+  }
+}
 
-  // Giải phóng ngay bộ đệm canvas tạm
-  cv.width = cv.height = 0;
-  return blob;
+/**
+ * Tạo bản ảnh xem trước nén nhẹ (mặc định cạnh dài tối đa 1800px JPG) khi lưu nháp vào IndexedDB
+ * để giảm áp lực RAM và dung lượng lưu trữ trên điện thoại.
+ */
+export async function createDraftPreviewBlob(
+  source,
+  { maxEdge = DRAFT_PREVIEW_MAX_EDGE, quality = DRAFT_PREVIEW_QUALITY, fallbackBlob = null } = {}
+) {
+  if (!source) return fallbackBlob;
+  const sw = source.naturalWidth || source.videoWidth || source.width;
+  const sh = source.naturalHeight || source.videoHeight || source.height;
+  if (!sw || !sh) return fallbackBlob;
+
+  // Nếu ảnh gốc đã nhỏ và dung lượng nhẹ (< 900KB) thì giữ nguyên để không giảm chất lượng không cần thiết
+  if (fallbackBlob instanceof Blob && fallbackBlob.size > 0 && fallbackBlob.size <= 900 * 1024 && Math.max(sw, sh) <= maxEdge) {
+    return fallbackBlob;
+  }
+
+  const scale = Math.min(1, maxEdge / Math.max(sw, sh));
+  const w = Math.max(1, Math.round(sw * scale));
+  const h = Math.max(1, Math.round(sh * scale));
+
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  try {
+    const ctx = cv.getContext('2d');
+    if (!ctx) return fallbackBlob;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, w, h);
+
+    const compressed = await new Promise((resolve) => {
+      cv.toBlob((b) => resolve(b && b.size > 0 ? b : null), 'image/jpeg', quality);
+    });
+    if (compressed && (!(fallbackBlob instanceof Blob) || compressed.size < fallbackBlob.size)) {
+      return compressed;
+    }
+    return fallbackBlob || compressed;
+  } catch {
+    return fallbackBlob;
+  } finally {
+    cv.width = cv.height = 0;
+  }
 }
 
 /**
@@ -508,7 +568,7 @@ export async function saveDraft({
   adj = null,
   thumbBlob = undefined,
   blob = undefined,
-  maxDrafts = 20
+  maxDrafts = MAX_DRAFTS_DEFAULT
 } = {}) {
   const { draftDb } = await openDatabases();
   const draftId = id || genId('draft');
