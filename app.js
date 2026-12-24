@@ -1,4 +1,4 @@
-import { initEngine, setSourceImage, setLut, renderFrame, resizeViewport, getEngineState } from './engine.js?v=20261224';
+import { initEngine, setSourceImage, setLut, renderFrame, resizeViewport, getEngineState } from './engine.js?v=20261227';
 import {
   openDatabases,
   saveLut,
@@ -16,6 +16,8 @@ import {
 import {
   createDefaultAdj,
   sanitizeAdj,
+  scaleAdj,
+  summarizeAdjChanges,
   getBuiltInPresets,
   importLutFiles,
   extractSampleImageData,
@@ -35,7 +37,7 @@ import {
   getGeminiModel,
   fetchAvailableGeminiModels,
   requestAiColorGrade
-} from './grading.js?v=20261224';
+} from './grading.js?v=20261227';
 import {
   DEFAULT_EXPORT_MAX_EDGE,
   DEFAULT_JPEG_QUALITY,
@@ -47,7 +49,7 @@ import {
   shareBlob,
   createExportPreviewUrl,
   revokeExportPreviewUrl
-} from './export.js?v=20261224';
+} from './export.js?v=20261227';
 
 // Nhóm thanh trượt chuẩn (-100..100, hoặc min tùy chỉnh)
 const GROUPS = {
@@ -69,7 +71,7 @@ const GROUPS = {
     ['clarity', 'Độ nổi khối'],
     ['dehaze', 'Khử mù'],
     ['sharpness', 'Sắc nét', 0],
-    ['vignette', 'Vignette'],
+    ['vignette', 'Tối góc'],
     ['grain', 'Hạt phim', 0],
     ['fade', 'Mờ điểm đen', 0]
   ]
@@ -100,12 +102,33 @@ const stage = $('#stage');
 const panel = $('#panel');
 const emptyWrap = $('#emptyWrap');
 const emptyBtn = $('#empty');
-const btnResumeLast = $('#btnResumeLast');
 const btnHold = $('#btnHold');
-const btnAutoTop = $('#btnAutoTop');
+const btnGallery = $('#btnGallery');
+const btnSettings = $('#btnSettings');
+const btnAllDrafts = $('#btnAllDrafts');
+const btnResetTop = $('#btnReset');
 const btnSaveTop = $('#btnSave');
+const recentDraftsGrid = $('#recentDraftsGrid');
 const saveStatusEl = $('#saveStatus');
 const toastEl = $('#toast');
+
+// Hộp thoại Ảnh & Bản nháp, Cài đặt, Menu ⋮ và Xác nhận xóa
+const draftsModal = $('#draftsModal');
+const btnDraftsClose = $('#btnDraftsClose');
+const settingsModal = $('#settingsModal');
+const btnSettingsClose = $('#btnSettingsClose');
+const draftMenuModal = $('#draftMenuModal');
+const btnDraftMenuClose = $('#btnDraftMenuClose');
+const btnDraftMenuOpen = $('#btnDraftMenuOpen');
+const btnDraftMenuDelete = $('#btnDraftMenuDelete');
+const btnDraftMenuCancel = $('#btnDraftMenuCancel');
+const draftMenuTitle = $('#draftMenuTitle');
+const draftMenuMeta = $('#draftMenuMeta');
+const confirmModal = $('#confirmModal');
+const confirmTitle = $('#confirmTitle');
+const confirmMsg = $('#confirmMsg');
+const btnConfirmCancel = $('#btnConfirmCancel');
+const btnConfirmOk = $('#btnConfirmOk');
 
 // Phần tử hộp thoại Xuất ảnh
 const exportModal = $('#exportModal');
@@ -154,6 +177,9 @@ let aiModelBusy = false;
 let aiModels = [];
 let aiNote = '';
 let aiNoteIsError = false;
+let aiBaseAdj = null;
+let aiPrevAdj = null;
+let aiIntensity = 100;
 
 let draftMetas = [];
 let draftThumbUrls = [];
@@ -197,19 +223,26 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-const rangeRowHtml = ([k, t, min = -100], val = 0, extraAttr = '') =>
-  `<label class="row"><span class="nm">${t}</span><input type="range" ${extraAttr} data-k="${k}" min="${min}" max="100" step="1" value="${val}" aria-label="${t}"><output>${val}</output></label>`;
+const rangeRowHtml = ([k, t, min = -100, max = 100, unit = '', cls = ''], val = 0, extraAttr = '') => {
+  const unitAttr = unit ? ` data-unit="${unit}"` : '';
+  const clsAttr = cls ? ` class="${cls}"` : '';
+  return `<label class="row"><span class="nm">${t}</span><input type="range"${clsAttr} ${extraAttr}${unitAttr} data-k="${k}" min="${min}" max="${max}" step="1" value="${val}" aria-label="${t}"><output>${val}${unit}</output></label>`;
+};
 
 function syncRange(input) {
   if (!input) return;
   const mn = +input.min;
   const mx = +input.max;
   const v = +input.value;
-  const p = ((v - mn) / (mx - mn)) * 100;
-  const z = (-mn / (mx - mn)) * 100;
+  const span = mx - mn || 1;
+  const p = ((v - mn) / span) * 100;
+  const z = (-mn / span) * 100;
+  const unit = input.dataset.unit || '';
   input.style.setProperty('--lo', Math.min(p, z));
   input.style.setProperty('--hi', Math.max(p, z));
-  input.nextElementSibling.textContent = (mn < 0 && v > 0 ? '+' : '') + v;
+  if (input.nextElementSibling) {
+    input.nextElementSibling.textContent = (mn < 0 && v > 0 ? '+' : '') + v + unit;
+  }
 }
 
 function syncAllStandardRanges() {
@@ -229,13 +262,73 @@ function formatTime(ts) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())} · ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
 }
 
+function formatShortDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+}
+
+function updateScrollFade(el) {
+  if (!el) return;
+  const max = el.scrollWidth - el.clientWidth;
+  if (max <= 2) {
+    el.classList.remove('has-left', 'has-right');
+    return;
+  }
+  el.classList.toggle('has-left', el.scrollLeft > 4);
+  el.classList.toggle('has-right', el.scrollLeft < max - 4);
+}
+
+const scrollFadeTargets = [];
+function bindScrollFade(el) {
+  if (!el || scrollFadeTargets.includes(el)) return;
+  el.classList.add('scroll-fade');
+  scrollFadeTargets.push(el);
+  el.addEventListener('scroll', () => updateScrollFade(el), { passive: true });
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => updateScrollFade(el)).observe(el);
+  }
+  requestAnimationFrame(() => updateScrollFade(el));
+}
+
+function syncAllScrollFades() {
+  for (const el of scrollFadeTargets) updateScrollFade(el);
+}
+
+let draftMenuId = null;
+let confirmCallback = null;
+
+function syncEditorState() {
+  app.classList.toggle('is-empty', !loaded);
+  if (btnSaveTop) btnSaveTop.disabled = !loaded;
+  if (btnResetTop) btnResetTop.disabled = !loaded;
+  if (!loaded) {
+    $('#title').textContent = 'LumaGrade';
+    setSaveStatus('');
+  }
+  requestAnimationFrame(syncAllScrollFades);
+}
+
 /* ==========================================================================
-   2. DỰNG KHUNG BẢNG ĐIỀU KHIỂN (8 TAB)
+   2. DỰNG KHUNG BẢNG ĐIỀU KHIỂN (7 TAB CHỈNH SỬA — NHÁP NẰM Ở SHEET RIÊNG)
    ========================================================================== */
+
+const SPLIT_TONING_ROWS = [
+  ['shadowHue', 'Sắc tối', 0, 360, '°', 'hue-range'],
+  ['shadowSat', 'Đậm tối', 0, 100, '', ''],
+  ['highlightHue', 'Sắc sáng', 0, 360, '°', 'hue-range'],
+  ['highlightSat', 'Đậm sáng', 0, 100, '', '']
+];
 
 panel.innerHTML =
   Object.entries(GROUPS)
-    .map(([id, g]) => `<section class="pane" data-p="${id}">${g.map((item) => rangeRowHtml(item, adj[item[0]])).join('')}</section>`)
+    .map(([id, g]) => {
+      const extra = id === 'color'
+        ? `<div class="divider"></div><div class="bar split-sub"><span class="sec-ttl">Ám màu (Split Toning)</span></div>${SPLIT_TONING_ROWS.map((item) => rangeRowHtml(item, adj[item[0]])).join('')}`
+        : '';
+      return `<section class="pane" data-p="${id}">${g.map((item) => rangeRowHtml(item, adj[item[0]])).join('')}${extra}</section>`;
+    })
     .join('') +
   `<section class="pane" data-p="hsl">
     <div class="bar">
@@ -262,7 +355,7 @@ panel.innerHTML =
     <div class="bar">
       <span class="sec-ttl" id="lutCount">Kho LUT (0)</span>
       <div class="bar-grp">
-        <button class="btn sm pri" type="button" data-act="import-lut">+ Nhập .cube/.zip</button>
+        <button class="btn sm" type="button" data-act="import-lut">+ Nhập .cube/.zip</button>
         <button class="btn sm" type="button" id="btnLutManage" data-act="toggle-lut-manage">Quản lý</button>
         <button class="btn sm danger" type="button" id="btnLutClear" data-act="clear-luts" hidden>Xóa hết</button>
       </div>
@@ -270,52 +363,39 @@ panel.innerHTML =
     <div class="lut-progress" id="lutProgress" hidden></div>
     <div class="luts" id="lutList"></div>
     ${rangeRowHtml(['lutIntensity', 'Cường độ', 0], adj.lutIntensity)}
-    <p class="hint" id="lutHint">Chạm "+ Nhập .cube/.zip" để lưu tệp LUT rời hoặc giải nén cả gói ZIP vào kho ngoại tuyến.</p>
+    <p class="hint" id="lutHint">Nhập tệp .cube hoặc gói .zip để dùng ngoại tuyến.</p>
   </section>` +
   `<section class="pane" data-p="auto">
     <div class="auto-actions">
-      <button class="btn pri" type="button" id="btnAutoSuggest" data-act="auto-suggest">Tự phối màu (3 gợi ý)</button>
+      <button class="btn" type="button" id="btnAutoSuggest" data-act="auto-suggest">Tự phối màu (3 gợi ý)</button>
       <button class="btn" type="button" id="btnAutoQuick" data-act="auto-quick">Cân sáng nhanh</button>
     </div>
     <div class="cards" id="suggestList">
-      <p class="hint">Chạm "Tự phối màu" để phân tích ảnh trên mẫu nhỏ và đề xuất 3 phương án phối màu (kết hợp kho LUT hiện có).</p>
+      <p class="hint">Chạm "Tự phối màu" để phân tích ảnh và đề xuất 3 phương án phối màu.</p>
     </div>
 
     <div class="divider"></div>
 
     <div class="bar">
-      <span class="sec-ttl">Phối màu AI (Gemini)</span>
-      <span class="model-pill" id="activeModelLabel">Mô hình: ${escHtml(DEFAULT_GEMINI_MODEL)}</span>
+      <span class="sec-ttl">Phối màu AI</span>
+      <button class="btn sm" type="button" data-act="open-settings">Cài đặt AI</button>
     </div>
     <textarea class="area" id="aiPrompt" placeholder="Mô tả phong cách mong muốn, ví dụ: nắng chiều phim Kodak ấm dịu, giữ da tự nhiên..."></textarea>
     <div class="auto-actions">
-      <button class="btn pri" type="button" id="btnAiGrade" data-act="ai-grade">Gửi AI phối màu</button>
+      <button class="btn" type="button" id="btnAiGrade" data-act="ai-grade">Gửi AI phối màu</button>
     </div>
     <div class="ai-note" id="aiNote" hidden></div>
-
-    <details class="key-box" id="keyBox">
-      <summary>
-        <span>Gemini API Key &amp; Mô hình</span>
-        <span class="key-badge" id="keyBadge">Chưa lưu</span>
-      </summary>
-      <div class="key-body">
-        <div class="field-row">
-          <input class="txt" id="apiKeyInput" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Nhập khóa AIza...">
-          <button class="btn sm pri" type="button" data-act="save-key">Lưu</button>
-          <button class="btn sm" type="button" data-act="clear-key">Xóa</button>
-        </div>
-        <button class="btn sm model-check-btn" type="button" id="btnCheckModels" data-act="check-models">Kiểm tra API Key &amp; Tải danh sách mô hình</button>
-        <label class="field-lbl" for="aiModelSelect">Chọn mô hình hỗ trợ generateContent</label>
-        <select class="sel" id="aiModelSelect" aria-label="Chọn mô hình Gemini"></select>
-        <label class="field-lbl" for="aiModelInput">Hoặc nhập tay tên mô hình</label>
-        <div class="field-row">
-          <input class="txt" id="aiModelInput" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${escHtml(DEFAULT_GEMINI_MODEL)}">
-          <button class="btn sm" type="button" data-act="save-model">Áp dụng</button>
-        </div>
-        <p class="model-status" id="aiModelStatus" aria-live="polite"></p>
-        <p class="hint" style="margin:0">Khóa API và tên mô hình chỉ lưu cục bộ trong trình duyệt (localStorage) trên thiết bị này.</p>
+    <div class="ai-result-meta" id="aiResultMeta" hidden>
+      <div class="ai-chips" id="aiChips" aria-label="Tóm tắt thông số AI"></div>
+      <label class="row ai-int-row">
+        <span class="nm">Cường độ AI</span>
+        <input type="range" id="aiIntensity" min="0" max="150" step="1" value="100" data-unit="%" aria-label="Cường độ AI">
+        <output>100%</output>
+      </label>
+      <div class="ai-meta-acts">
+        <button class="btn sm" type="button" id="btnAiUndo" data-act="ai-undo">Hoàn tác AI</button>
       </div>
-    </details>
+    </div>
 
     <div class="divider"></div>
     <div class="bar"><span class="sec-ttl">Công thức dựng sẵn</span></div>
@@ -331,30 +411,22 @@ panel.innerHTML =
       <button class="btn" type="button" data-act="rot">Xoay 90°</button>
       <button class="btn" type="button" data-act="flip">Lật ngang</button>
     </div>
-  </section>` +
-  `<section class="pane" data-p="drafts">
-    <div class="bar">
-      <span class="sec-ttl" id="draftCount">Bản nháp tự động lưu (0)</span>
-      <button class="btn sm" type="button" data-act="refresh-drafts">Làm mới</button>
-    </div>
-    <div class="draft-list" id="draftList"></div>
   </section>`;
 
 panel.querySelectorAll('input[type=range]').forEach(syncRange);
+bindScrollFade($('#tabs'));
+bindScrollFade($('#hslBar'));
+bindScrollFade($('#lutList'));
 
 const tabs = [...document.querySelectorAll('#tabs button')];
 function showTab(t) {
-  const prevTab = activeTab;
   activeTab = t;
   tabs.forEach((b) => b.setAttribute('aria-selected', b.dataset.t === t));
   panel.querySelectorAll('.pane').forEach((p) => {
     p.hidden = p.dataset.p !== t;
   });
   panel.scrollTop = 0;
-  if (prevTab === 'drafts' && t !== 'drafts') {
-    clearDraftThumbUrls();
-  }
-  if (t === 'drafts') refreshDraftsList();
+  requestAnimationFrame(syncAllScrollFades);
 }
 $('#tabs').onclick = (e) => {
   const b = e.target.closest('button');
@@ -426,7 +498,7 @@ async function syncEngineLut(lutId) {
   }
 }
 
-async function applyAdj(nextAdj, { save = true, keepSuggestion = false } = {}) {
+async function applyAdj(nextAdj, { save = true, keepSuggestion = false, keepAiState = false } = {}) {
   const clean = sanitizeAdj(nextAdj);
   Object.assign(adj, clean);
   adj.hsl = [...clean.hsl];
@@ -434,6 +506,9 @@ async function applyAdj(nextAdj, { save = true, keepSuggestion = false } = {}) {
   if (!keepSuggestion) {
     activeSuggestionId = null;
     renderSuggestions();
+  }
+  if (!keepAiState && aiBaseAdj) {
+    clearAiResultState();
   }
 
   syncAllStandardRanges();
@@ -485,6 +560,7 @@ function renderLutList() {
     .join('');
 
   listEl.innerHTML = noneBtn + items;
+  requestAnimationFrame(syncAllScrollFades);
 }
 
 async function refreshLutList() {
@@ -547,6 +623,49 @@ function setAiNote(text, isError = false) {
   noteEl.hidden = !aiNote;
 }
 
+function clearAiResultState() {
+  aiBaseAdj = null;
+  aiPrevAdj = null;
+  aiIntensity = 100;
+  const metaEl = $('#aiResultMeta');
+  const chipsEl = $('#aiChips');
+  const intEl = $('#aiIntensity');
+  if (metaEl) metaEl.hidden = true;
+  if (chipsEl) chipsEl.innerHTML = '';
+  if (intEl) {
+    intEl.value = 100;
+    syncRange(intEl);
+  }
+}
+
+function renderAiResultMeta(displayAdj = null) {
+  const metaEl = $('#aiResultMeta');
+  const chipsEl = $('#aiChips');
+  const intEl = $('#aiIntensity');
+  if (!metaEl || !chipsEl) return;
+  if (!aiBaseAdj) {
+    metaEl.hidden = true;
+    chipsEl.innerHTML = '';
+    return;
+  }
+  const src = displayAdj || scaleAdj(aiBaseAdj, aiIntensity);
+  const chips = summarizeAdjChanges(src, 6);
+  if (aiIntensity === 0) {
+    chipsEl.innerHTML = '<span class="ai-chip">Ảnh gốc (0%)</span>';
+  } else if (!chips.length) {
+    chipsEl.innerHTML = '<span class="ai-chip">Tinh chỉnh nhẹ</span>';
+  } else {
+    chipsEl.innerHTML = chips
+      .map((c) => `<span class="ai-chip"${c.title ? ` title="${escHtml(c.title)}"` : ''}>${escHtml(c.label)}</span>`)
+      .join('');
+  }
+  if (intEl && document.activeElement !== intEl) {
+    intEl.value = aiIntensity;
+    syncRange(intEl);
+  }
+  metaEl.hidden = false;
+}
+
 function setModelStatus(text, isError = false) {
   const el = $('#aiModelStatus');
   if (!el) return;
@@ -572,7 +691,9 @@ function syncModelUi() {
     }
     selectEl.innerHTML = items
       .map((m) => {
-        const label = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
+        const label = m.displayName && m.displayName !== m.id
+          ? (m.displayName.startsWith(m.id) ? m.displayName : `${m.id} — ${m.displayName}`)
+          : m.id;
         return `<option value="${escHtml(m.id)}">${escHtml(label)}</option>`;
       })
       .join('');
@@ -636,11 +757,10 @@ async function checkGeminiModels() {
   if (aiModelBusy) return;
   const key = resolveCurrentInputApiKey({ persist: true });
   if (!key) {
-    const keyBox = $('#keyBox');
-    if (keyBox) keyBox.open = true;
+    openSettingsModal();
     $('#apiKeyInput')?.focus();
     setModelStatus('Vui lòng nhập Gemini API Key trước khi kiểm tra.', true);
-    showToast('Hãy nhập Gemini API Key trước.');
+    showToast('Hãy nhập Gemini API Key trong Cài đặt.');
     return;
   }
 
@@ -749,15 +869,14 @@ async function runAiColorGrade() {
 
   const key = resolveCurrentInputApiKey({ persist: true });
   if (!key) {
-    const keyBox = $('#keyBox');
-    if (keyBox) keyBox.open = true;
+    openSettingsModal();
     $('#apiKeyInput')?.focus();
-    setAiNote('Chưa có Gemini API Key. Vui lòng nhập và lưu khóa API trước.', true);
-    showToast('Hãy nhập và lưu Gemini API Key trước.');
+    setAiNote('Chưa có khóa API. Vui lòng nhập và lưu trong Cài đặt trước.', true);
+    showToast('Hãy nhập API Key trong Cài đặt trước.');
     return;
   }
 
-  // Đọc tên mô hình hiện tại từ ô nhập tay (nếu người dùng đã gõ khác) hoặc localStorage
+  // Đọc tên mô hình hiện tại từ ô nhập tay trong Cài đặt hoặc localStorage
   const inputModel = normalizeGeminiModel($('#aiModelInput')?.value || '');
   if (inputModel && inputModel !== getGeminiModel()) {
     saveGeminiModel(inputModel);
@@ -770,9 +889,9 @@ async function runAiColorGrade() {
   aiBusy = true;
   if (btn) {
     btn.disabled = true;
-    btn.textContent = `Đang gọi ${selectedModel}...`;
+    btn.textContent = 'Đang phân tích màu...';
   }
-  setAiNote(`Đang gửi ảnh tới mô hình: ${selectedModel}...`, false);
+  setAiNote('Đang phân tích ảnh và đề xuất bảng màu...', false);
 
   try {
     const res = await requestAiColorGrade(aiPreviewBase64, promptText, key, {
@@ -780,16 +899,20 @@ async function runAiColorGrade() {
       availableLuts: lutMetas,
       imageFingerprint
     });
-    const usedModel = res.model || selectedModel;
     syncModelUi();
-    setAiNote(`[${usedModel}] ${res.note || 'Đã áp dụng bảng màu đề xuất từ Gemini.'}`, false);
-    await applyAdj({ ...res.adj, rotation: adj.rotation, flipH: adj.flipH }, { save: true });
-    showToast(`Đã áp dụng màu từ ${usedModel}.`);
+    aiPrevAdj = sanitizeAdj({ ...adj, hsl: [...adj.hsl] });
+    aiBaseAdj = sanitizeAdj({ ...res.adj, rotation: adj.rotation, flipH: adj.flipH });
+    aiIntensity = 100;
+    setAiNote(res.summary || res.note || 'Đã áp dụng bảng màu đề xuất từ AI.', false);
+    await applyAdj(aiBaseAdj, { save: true, keepAiState: true });
+    renderAiResultMeta(aiBaseAdj);
+    showToast('Đã áp dụng phối màu AI.');
   } catch (err) {
     console.error(err);
-    const msg = err?.message || `Lỗi gọi Gemini AI [mô hình: ${selectedModel}].`;
+    const msg = err?.message || 'Lỗi kết nối dịch vụ phối màu AI.';
+    setModelStatus(msg, true);
     setAiNote(msg, true);
-    showToast(`Lỗi Gemini (${err?.status || 'mạng'}) — xem chi tiết phía trên.`, 4200);
+    showToast(`Lỗi AI (${err?.status || 'mạng'}) — mở Cài đặt để kiểm tra.`, 4200);
   } finally {
     aiBusy = false;
     if (btn) {
@@ -868,8 +991,7 @@ async function renderExportPreview() {
     expImg.hidden = false;
     expLoading.hidden = true;
     expTip.hidden = false;
-    const capNote = res.capped ? ' · Đã tối ưu kích thước cho thiết bị' : '';
-    expMeta.textContent = `${res.width} × ${res.height} px · ${formatBytes(res.size)} · JPG${capNote}`;
+    expMeta.textContent = `${res.width} × ${res.height} px · ${formatBytes(res.size)} · JPG`;
     btnExpShare.disabled = false;
     btnExpDownload.disabled = false;
   } catch (err) {
@@ -954,8 +1076,55 @@ btnExpXmp.onclick = () => {
   }
 };
 
+function openDraftsModal() {
+  refreshDraftsList();
+  draftsModal.hidden = false;
+}
+function closeDraftsModal() {
+  draftsModal.hidden = true;
+}
+function openSettingsModal() {
+  syncKeyBadge();
+  syncModelUi();
+  settingsModal.hidden = false;
+}
+function closeSettingsModal() {
+  settingsModal.hidden = true;
+}
+
+function openDraftMenu(id) {
+  const rec = draftMetas.find((d) => d.id === id);
+  if (!rec) return;
+  draftMenuId = id;
+  draftMenuTitle.textContent = rec.name || 'Bản nháp';
+  const dims = rec.width && rec.height ? `${rec.width}×${rec.height} · ` : '';
+  draftMenuMeta.textContent = `${dims}${formatTime(rec.updatedAt)}`;
+  draftMenuModal.hidden = false;
+}
+function closeDraftMenu() {
+  draftMenuId = null;
+  draftMenuModal.hidden = true;
+}
+
+function askConfirm({ title = 'Xác nhận?', message = 'Thao tác này không thể hoàn tác.', okLabel = 'Xóa', onConfirm = null } = {}) {
+  confirmTitle.textContent = title;
+  confirmMsg.textContent = message;
+  btnConfirmOk.textContent = okLabel;
+  confirmCallback = onConfirm;
+  confirmModal.hidden = false;
+}
+function closeConfirm() {
+  confirmCallback = null;
+  confirmModal.hidden = true;
+}
+
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !exportModal.hidden) closeExportModal();
+  if (e.key !== 'Escape') return;
+  if (!confirmModal.hidden) closeConfirm();
+  else if (!draftMenuModal.hidden) closeDraftMenu();
+  else if (!settingsModal.hidden) closeSettingsModal();
+  else if (!draftsModal.hidden) closeDraftsModal();
+  else if (!exportModal.hidden) closeExportModal();
 });
 
 /* ==========================================================================
@@ -971,29 +1140,58 @@ function renderDraftsList() {
   clearDraftThumbUrls();
   const listEl = $('#draftList');
   const countEl = $('#draftCount');
-  if (countEl) countEl.textContent = `Bản nháp tự động lưu (${draftMetas.length})`;
+  if (countEl) countEl.textContent = `Bản nháp đã lưu (${draftMetas.length})`;
 
-  if (!loaded && draftMetas.length > 0) {
-    btnResumeLast.textContent = `Mở nháp gần nhất: ${draftMetas[0].name}`;
-    btnResumeLast.hidden = false;
-  } else {
-    btnResumeLast.hidden = true;
+  const urlById = new Map();
+  for (const d of draftMetas) {
+    if (d.thumbBlob instanceof Blob) {
+      const url = URL.createObjectURL(d.thumbBlob);
+      draftThumbUrls.push(url);
+      urlById.set(d.id, url);
+    }
   }
 
+  const moreSvg = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="4.5" r="1.5" fill="currentColor"/><circle cx="10" cy="10" r="1.5" fill="currentColor"/><circle cx="10" cy="15.5" r="1.5" fill="currentColor"/></svg>';
+
+  // 1. Lưới Bản nháp gần đây trên Empty State (tối đa 3 bản)
+  if (recentDraftsGrid) {
+    const recent = draftMetas.slice(0, 3);
+    if (!recent.length) {
+      recentDraftsGrid.innerHTML = '<p class="recent-empty">Chưa có bản nháp nào</p>';
+    } else {
+      recentDraftsGrid.innerHTML = recent
+        .map((d) => {
+          const thumbUrl = urlById.get(d.id);
+          const thumbHtml = thumbUrl
+            ? `<img class="recent-thumb" src="${thumbUrl}" alt="${escHtml(d.name || 'Bản nháp')}">`
+            : '<div class="recent-thumb skeleton" aria-hidden="true"></div>';
+          return `<article class="recent-card">
+            <button class="recent-open" type="button" data-open-draft="${escHtml(d.id)}" aria-label="Mở bản nháp ${escHtml(d.name || '')}">
+              ${thumbHtml}
+            </button>
+            <div class="recent-meta-row">
+              <span class="recent-date">${formatShortDate(d.updatedAt)}</span>
+              <button class="more-btn" type="button" data-draft-menu="${escHtml(d.id)}" aria-label="Tùy chọn bản nháp ${escHtml(d.name || '')}">${moreSvg}</button>
+            </div>
+          </article>`;
+        })
+        .join('');
+    }
+  }
+
+  // 2. Danh sách đầy đủ trong hộp thoại Ảnh & Bản nháp
   if (!listEl) return;
   if (!draftMetas.length) {
-    listEl.innerHTML = '<p class="hint">Chưa có bản nháp nào. Mở một ảnh bất kỳ để hệ thống tự động lưu lại quá trình chỉnh màu.</p>';
+    listEl.innerHTML = '<p class="hint">Chưa có bản nháp nào. Mở một ảnh bất kỳ để tự động lưu quá trình chỉnh màu.</p>';
     return;
   }
 
   listEl.innerHTML = draftMetas
     .map((d) => {
-      let thumbHtml = '<div class="draft-thumb" aria-hidden="true"></div>';
-      if (d.thumbBlob instanceof Blob) {
-        const url = URL.createObjectURL(d.thumbBlob);
-        draftThumbUrls.push(url);
-        thumbHtml = `<img class="draft-thumb" src="${url}" alt="">`;
-      }
+      const thumbUrl = urlById.get(d.id);
+      const thumbHtml = thumbUrl
+        ? `<img class="draft-thumb" src="${thumbUrl}" alt="">`
+        : '<div class="draft-thumb" aria-hidden="true"></div>';
       const dims = d.width && d.height ? `${d.width}×${d.height} · ` : '';
       const active = d.id === currentDraftId;
       return `<div class="draft-item ${active ? 'active' : ''}">
@@ -1002,9 +1200,7 @@ function renderDraftsList() {
           <span class="draft-name">${escHtml(d.name || 'Bản nháp')}</span>
           <span class="draft-meta">${dims}${formatTime(d.updatedAt)}${active ? ' · Đang mở' : ''}</span>
         </button>
-        <div class="draft-acts">
-          <button class="btn sm danger" type="button" data-del-draft="${escHtml(d.id)}" aria-label="Xóa bản nháp">Xóa</button>
-        </div>
+        <button class="more-btn" type="button" data-draft-menu="${escHtml(d.id)}" aria-label="Tùy chọn bản nháp ${escHtml(d.name || '')}">${moreSvg}</button>
       </div>`;
     })
     .join('');
@@ -1200,10 +1396,13 @@ async function openImageBlob(blob, { fileName = 'Ảnh chưa đặt tên', draft
   currentFileName = safeName;
   emptyWrap.hidden = true;
   $('#title').textContent = safeName;
+  closeDraftsModal();
+  syncEditorState();
 
   suggestions = [];
   activeSuggestionId = null;
   setAiNote('', false);
+  clearAiResultState();
   renderSuggestions();
 
   const nextAdj = initialAdj ? sanitizeAdj(initialAdj) : createDefaultAdj();
@@ -1266,6 +1465,28 @@ async function openDraftById(id) {
 
 panel.addEventListener('input', (e) => {
   const el = e.target;
+  if (el.id === 'aiIntensity') {
+    aiIntensity = +el.value;
+    syncRange(el);
+    if (!aiBaseAdj || !loaded) return;
+    const prevLutId = adj.lutId;
+    const scaled = scaleAdj(aiBaseAdj, aiIntensity);
+    scaled.rotation = adj.rotation;
+    scaled.flipH = adj.flipH;
+    Object.assign(adj, scaled);
+    adj.hsl = [...scaled.hsl];
+    syncAllStandardRanges();
+    syncHslUi();
+    pickLutUi(adj.lutId);
+    renderAiResultMeta(scaled);
+    if (scaled.lutId !== prevLutId) {
+      syncEngineLut(adj.lutId).then(() => draw());
+    } else {
+      draw();
+    }
+    scheduleAutoSave();
+    return;
+  }
   if (el.dataset.k) {
     adj[el.dataset.k] = +el.value;
     syncRange(el);
@@ -1285,7 +1506,18 @@ panel.addEventListener('input', (e) => {
   }
 });
 
-panel.addEventListener('click', async (e) => {
+async function performDeleteDraft(id) {
+  if (!id) return;
+  await deleteDraft(id).catch(() => {});
+  if (currentDraftId === id) {
+    currentDraftId = null;
+    setSaveStatus('');
+  }
+  await refreshDraftsList();
+  showToast('Đã xóa bản nháp.');
+}
+
+async function handleActionClick(e) {
   // Chọn dải HSL
   const hslBtn = e.target.closest('[data-hsl-band]');
   if (hslBtn) {
@@ -1349,6 +1581,14 @@ panel.addEventListener('click', async (e) => {
     return;
   }
 
+  // Mở menu tùy chọn ⋮ cho bản nháp
+  const menuBtn = e.target.closest('[data-draft-menu]');
+  if (menuBtn) {
+    e.stopPropagation();
+    openDraftMenu(menuBtn.dataset.draftMenu);
+    return;
+  }
+
   // Mở 1 bản nháp
   const openDraftBtn = e.target.closest('[data-open-draft]');
   if (openDraftBtn) {
@@ -1356,17 +1596,16 @@ panel.addEventListener('click', async (e) => {
     return;
   }
 
-  // Xóa 1 bản nháp
+  // Xóa trực tiếp (dự phòng tương thích ngược)
   const delDraftBtn = e.target.closest('[data-del-draft]');
   if (delDraftBtn) {
     const id = delDraftBtn.dataset.delDraft;
-    await deleteDraft(id).catch(() => {});
-    if (currentDraftId === id) {
-      currentDraftId = null;
-      setSaveStatus('');
-    }
-    await refreshDraftsList();
-    showToast('Đã xóa bản nháp.');
+    askConfirm({
+      title: 'Xóa bản nháp?',
+      message: 'Thao tác này không thể hoàn tác.',
+      okLabel: 'Xóa',
+      onConfirm: () => performDeleteDraft(id)
+    });
     return;
   }
 
@@ -1401,18 +1640,24 @@ panel.addEventListener('click', async (e) => {
     lutManageMode = !lutManageMode;
     renderLutList();
   } else if (act === 'clear-luts') {
-    if (!confirm('Xóa toàn bộ LUT khỏi kho lưu trữ?')) return;
-    await clearAllLuts().catch(() => {});
-    lutManageMode = false;
-    if (adj.lutId) {
-      adj.lutId = null;
-      activeLutCache = null;
-      setLut(null);
-      draw();
-      scheduleAutoSave();
-    }
-    await refreshLutList();
-    showToast('Đã dọn sạch kho LUT.');
+    askConfirm({
+      title: 'Xóa toàn bộ LUT?',
+      message: 'Tất cả tệp LUT đã nhập vào kho ngoại tuyến sẽ bị xóa.',
+      okLabel: 'Xóa hết',
+      onConfirm: async () => {
+        await clearAllLuts().catch(() => {});
+        lutManageMode = false;
+        if (adj.lutId) {
+          adj.lutId = null;
+          activeLutCache = null;
+          setLut(null);
+          draw();
+          scheduleAutoSave();
+        }
+        await refreshLutList();
+        showToast('Đã dọn sạch kho LUT.');
+      }
+    });
   } else if (act === 'auto-suggest') {
     await runAutoSuggest();
   } else if (act === 'auto-quick') {
@@ -1422,6 +1667,14 @@ panel.addEventListener('click', async (e) => {
     showToast('Đã cân bằng ánh sáng nhanh.');
   } else if (act === 'ai-grade') {
     await runAiColorGrade();
+  } else if (act === 'ai-undo') {
+    if (!aiPrevAdj) return;
+    const prev = sanitizeAdj({ ...aiPrevAdj, rotation: adj.rotation, flipH: adj.flipH });
+    await applyAdj(prev, { save: true });
+    setAiNote('Đã hoàn tác phối màu AI.', false);
+    showToast('Đã hoàn tác phối màu AI.');
+  } else if (act === 'open-settings') {
+    openSettingsModal();
   } else if (act === 'save-key') {
     const val = sanitizeApiKey($('#apiKeyInput')?.value || '');
     if (!val) return showToast('Vui lòng nhập khóa API hợp lệ.');
@@ -1429,7 +1682,7 @@ panel.addEventListener('click', async (e) => {
     syncKeyBadge();
     if (ok) {
       setModelStatus('Đã lưu API Key cục bộ. Bấm "Kiểm tra API Key & Tải danh sách mô hình" để xác nhận.', false);
-      showToast('Đã lưu Gemini API Key.');
+      showToast('Đã lưu API Key.');
     } else {
       setModelStatus('Trình duyệt đang chặn localStorage nên không lưu được API Key.', true);
       showToast('Không thể lưu API Key vào localStorage (chế độ ẩn danh/bị chặn).', 3800);
@@ -1440,7 +1693,7 @@ panel.addEventListener('click', async (e) => {
     syncKeyBadge();
     syncModelUi();
     setModelStatus('Đã xóa API Key khỏi thiết bị.', false);
-    showToast('Đã xóa Gemini API Key.');
+    showToast('Đã xóa API Key.');
   } else if (act === 'check-models') {
     await checkGeminiModels();
   } else if (act === 'save-model') {
@@ -1448,9 +1701,9 @@ panel.addEventListener('click', async (e) => {
   } else if (act === 'refresh-drafts') {
     await refreshDraftsList();
   }
-});
+}
 
-panel.addEventListener('change', (e) => {
+function handleControlChange(e) {
   const el = e.target;
   if (el && el.id === 'aiModelSelect') {
     const chosen = normalizeGeminiModel(el.value);
@@ -1458,17 +1711,77 @@ panel.addEventListener('change', (e) => {
       const saved = saveGeminiModel(chosen);
       syncModelUi();
       setModelStatus(`Đang dùng mô hình: ${saved}`, false);
-      showToast(`Đã chọn mô hình: ${saved}`);
+      showToast('Đã cập nhật mô hình AI.');
     }
   }
-});
+}
 
-panel.addEventListener('keydown', (e) => {
+function handleControlKeydown(e) {
   if (e.key === 'Enter' && e.target?.id === 'aiModelInput') {
     e.preventDefault();
     applyManualGeminiModel(e.target.value);
   }
+}
+
+for (const container of [panel, draftsModal, settingsModal, recentDraftsGrid]) {
+  if (!container) continue;
+  container.addEventListener('click', handleActionClick);
+  container.addEventListener('change', handleControlChange);
+  container.addEventListener('keydown', handleControlKeydown);
+}
+
+// Mở/đóng các sheet & modal
+if (btnGallery) btnGallery.onclick = openDraftsModal;
+if (btnAllDrafts) btnAllDrafts.onclick = openDraftsModal;
+if (btnDraftsClose) btnDraftsClose.onclick = closeDraftsModal;
+draftsModal?.addEventListener('click', (e) => {
+  if (e.target === draftsModal) closeDraftsModal();
 });
+
+if (btnSettings) btnSettings.onclick = openSettingsModal;
+if (btnSettingsClose) btnSettingsClose.onclick = closeSettingsModal;
+settingsModal?.addEventListener('click', (e) => {
+  if (e.target === settingsModal) closeSettingsModal();
+});
+
+if (btnDraftMenuClose) btnDraftMenuClose.onclick = closeDraftMenu;
+if (btnDraftMenuCancel) btnDraftMenuCancel.onclick = closeDraftMenu;
+draftMenuModal?.addEventListener('click', (e) => {
+  if (e.target === draftMenuModal) closeDraftMenu();
+});
+if (btnDraftMenuOpen) {
+  btnDraftMenuOpen.onclick = async () => {
+    const id = draftMenuId;
+    closeDraftMenu();
+    if (id) await openDraftById(id);
+  };
+}
+if (btnDraftMenuDelete) {
+  btnDraftMenuDelete.onclick = () => {
+    const id = draftMenuId;
+    const rec = draftMetas.find((d) => d.id === id);
+    closeDraftMenu();
+    if (!id) return;
+    askConfirm({
+      title: 'Xóa bản nháp?',
+      message: rec?.name ? `"${rec.name}" sẽ bị xóa khỏi thiết bị.` : 'Thao tác này không thể hoàn tác.',
+      okLabel: 'Xóa',
+      onConfirm: () => performDeleteDraft(id)
+    });
+  };
+}
+
+if (btnConfirmCancel) btnConfirmCancel.onclick = closeConfirm;
+confirmModal?.addEventListener('click', (e) => {
+  if (e.target === confirmModal) closeConfirm();
+});
+if (btnConfirmOk) {
+  btnConfirmOk.onclick = async () => {
+    const fn = confirmCallback;
+    closeConfirm();
+    if (typeof fn === 'function') await fn();
+  };
+}
 
 // Mở ảnh & nhập LUT
 const pickImageFile = () => {
@@ -1478,7 +1791,9 @@ const pickImageFile = () => {
   }
   $('#file').click();
 };
-$('#btnOpen').onclick = emptyBtn.onclick = pickImageFile;
+const btnOpen = $('#btnOpen');
+if (btnOpen) btnOpen.onclick = pickImageFile;
+if (emptyBtn) emptyBtn.onclick = pickImageFile;
 $('#file').onchange = async (e) => {
   const f = e.target.files?.[0];
   e.target.value = '';
@@ -1496,16 +1811,6 @@ $('#lutFile').onchange = async (e) => {
   const files = e.target.files ? [...e.target.files] : [];
   e.target.value = '';
   if (files.length) await handleLutImport(files);
-};
-
-btnResumeLast.onclick = () => {
-  if (draftMetas[0]) openDraftById(draftMetas[0].id);
-};
-
-btnAutoTop.onclick = () => {
-  showTab('auto');
-  if (loaded) runAutoSuggest();
-  else showToast('Hãy mở một ảnh trước khi tự phối màu.');
 };
 
 // Giữ xem gốc (nút hoặc chạm giữ trực tiếp lên khung ảnh)
@@ -1527,7 +1832,7 @@ for (const el of [btnHold, cv]) {
   el.addEventListener('contextmenu', (e) => e.preventDefault());
 }
 
-$('#btnReset').onclick = () => loaded && resetAllAdjustments();
+if (btnResetTop) btnResetTop.onclick = () => loaded && resetAllAdjustments();
 $('#btnZoom').onclick = (e) => e.currentTarget.setAttribute('aria-pressed', app.classList.toggle('big'));
 
 // Lưu ngay thông số và giải phóng URL xem trước khi rời trang
@@ -1546,50 +1851,11 @@ window.addEventListener('pagehide', (e) => {
 });
 
 /* ==========================================================================
-   10. GIAO DIỆN COOL/WARM, PWA (SERVICE WORKER & NÚT CÀI ĐẶT), DI TRÚ MÔ HÌNH & KHỞI ĐỘNG
+   10. PWA (SERVICE WORKER & NÚT CÀI ĐẶT), DI TRÚ MÔ HÌNH & KHỞI ĐỘNG
    ========================================================================== */
 
-const THEME_STORAGE_KEY = 'lumagrade_theme';
-const THEME_META_COLOR = { cool: '#171F29', warm: '#211B18' };
-const btnTheme = $('#btnTheme');
-const themeLabel = $('#themeLabel');
-
-function readSavedTheme() {
-  try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'warm' || saved === 'cool') return saved;
-  } catch { /* bỏ qua nếu trình duyệt chặn localStorage */ }
-  return document.documentElement.dataset.theme === 'warm' ? 'warm' : 'cool';
-}
-
-function applyTheme(theme, { persist = true } = {}) {
-  const next = theme === 'warm' ? 'warm' : 'cool';
-  document.documentElement.dataset.theme = next;
-  const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute('content', THEME_META_COLOR[next]);
-  if (themeLabel) themeLabel.textContent = next === 'warm' ? 'Ấm' : 'Lạnh';
-  if (btnTheme) {
-    btnTheme.setAttribute('aria-pressed', String(next === 'warm'));
-    btnTheme.setAttribute(
-      'aria-label',
-      next === 'warm' ? 'Đang dùng tông Ấm — chạm để chuyển tông Lạnh' : 'Đang dùng tông Lạnh — chạm để chuyển tông Ấm'
-    );
-    btnTheme.title = next === 'warm' ? 'Tông Ấm (chạm đổi sang Lạnh)' : 'Tông Lạnh (chạm đổi sang Ấm)';
-  }
-  if (persist) {
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch { /* bỏ qua */ }
-  }
-}
-
-applyTheme(readSavedTheme(), { persist: false });
-if (btnTheme) {
-  btnTheme.addEventListener('click', () => {
-    const cur = document.documentElement.dataset.theme === 'warm' ? 'warm' : 'cool';
-    applyTheme(cur === 'warm' ? 'cool' : 'warm');
-  });
-}
+try { localStorage.removeItem('lumagrade_theme'); } catch { /* bỏ qua */ }
+syncEditorState();
 
 let deferredInstallPrompt = null;
 let installDismissed = false;

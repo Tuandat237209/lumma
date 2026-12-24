@@ -15,15 +15,34 @@ const RANGE_SIGNED = Object.freeze([
   'exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks',
   'temp', 'tint', 'vibrance', 'saturation', 'clarity', 'dehaze', 'vignette'
 ]);
-const RANGE_UNSIGNED = Object.freeze(['sharpness', 'grain', 'fade', 'lutIntensity']);
+const RANGE_UNSIGNED = Object.freeze([
+  'sharpness', 'grain', 'fade', 'lutIntensity', 'shadowSat', 'highlightSat'
+]);
+const RANGE_HUE = Object.freeze(['shadowHue', 'highlightHue']);
+
+const HSL_ALIASES = Object.freeze({
+  red: 0, reds: 0,
+  orange: 1, oranges: 1, skin: 1,
+  yellow: 2, yellows: 2,
+  green: 3, greens: 3, lime: 3,
+  cyan: 4, aqua: 4, teal: 4, aquas: 4,
+  blue: 5, blues: 5,
+  purple: 6, purples: 6, violet: 6, violets: 6,
+  magenta: 7, magentas: 7, pink: 7, rose: 7
+});
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const roundInt = (v) => Math.round(Number(v) || 0);
 const luma709 = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+const normHueDeg = (deg) => {
+  const n = Number(deg);
+  if (!Number.isFinite(n)) return 0;
+  return (((Math.round(n) % 360) + 360) % 360);
+};
 
 /* ==========================================================================
-   1. HỢP ĐỒNG THÔNG SỐ ADJ (KHỚP 100% VỚI ENGINE.JS, BAO GỒM DEHAZE & HSL)
+   1. HỢP ĐỒNG THÔNG SỐ ADJ (KHỚP 100% VỚI ENGINE.JS, BAO GỒM DEHAZE, HSL & SPLIT TONING)
    ========================================================================== */
 
 export function createDefaultAdj() {
@@ -44,6 +63,10 @@ export function createDefaultAdj() {
     vignette: 0,
     grain: 0,
     fade: 0,
+    shadowHue: 0,
+    shadowSat: 0,
+    highlightHue: 0,
+    highlightSat: 0,
     hsl: new Array(24).fill(0),
     lutId: null,
     lutIntensity: 100,
@@ -52,65 +75,108 @@ export function createDefaultAdj() {
   };
 }
 
+function shouldScaleUnitDecimals(values) {
+  let hasFracUnit = false;
+  for (const raw of values) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n === 0) continue;
+    if (Math.abs(n) > 1.001) return false;
+    if (!Number.isInteger(n)) hasFracUnit = true;
+  }
+  return hasFracUnit;
+}
+
 /**
  * Chuẩn hóa mảng HSL 24 số (8 dải × [hue, sat, lum] trong [-100, 100]).
- * Hỗ trợ cả mảng phẳng 24 phần tử lẫn object theo tên dải màu (phòng trường hợp AI trả về object).
+ * Hỗ trợ mảng phẳng 24 phần tử, object theo tên dải màu (kèm alias aqua/teal/violet/pink),
+ * và tự nhân 100 nếu dữ liệu đến ở thang thập phân -1..1.
  */
-function sanitizeHsl(rawHsl) {
+function sanitizeHsl(rawHsl, { unitScaleHint = false } = {}) {
   const out = new Array(24).fill(0);
   if (!rawHsl) return out;
 
+  const collected = [];
   if (Array.isArray(rawHsl)) {
     const len = Math.min(24, rawHsl.length);
     for (let i = 0; i < len; i++) {
       const n = Number(rawHsl[i]);
-      out[i] = Number.isFinite(n) ? clamp(Math.round(n), -100, 100) : 0;
+      out[i] = Number.isFinite(n) ? n : 0;
+      collected.push(out[i]);
     }
-    return out;
-  }
-
-  if (typeof rawHsl === 'object') {
-    for (let b = 0; b < HSL_BAND_NAMES.length; b++) {
-      const entry = rawHsl[HSL_BAND_NAMES[b]];
+  } else if (typeof rawHsl === 'object') {
+    for (const [rawKey, entry] of Object.entries(rawHsl)) {
+      const b = HSL_ALIASES[String(rawKey).trim().toLowerCase()];
+      if (b === undefined) continue;
       if (Array.isArray(entry)) {
         for (let c = 0; c < 3; c++) {
           const n = Number(entry[c]);
-          out[b * 3 + c] = Number.isFinite(n) ? clamp(Math.round(n), -100, 100) : 0;
+          out[b * 3 + c] = Number.isFinite(n) ? n : 0;
+          collected.push(out[b * 3 + c]);
         }
       } else if (entry && typeof entry === 'object') {
-        const vals = [entry.h ?? entry.hue ?? 0, entry.s ?? entry.sat ?? entry.saturation ?? 0, entry.l ?? entry.lum ?? entry.luminance ?? 0];
+        const vals = [
+          entry.h ?? entry.hue ?? 0,
+          entry.s ?? entry.sat ?? entry.saturation ?? 0,
+          entry.l ?? entry.lum ?? entry.luminance ?? entry.lightness ?? 0
+        ];
         for (let c = 0; c < 3; c++) {
           const n = Number(vals[c]);
-          out[b * 3 + c] = Number.isFinite(n) ? clamp(Math.round(n), -100, 100) : 0;
+          out[b * 3 + c] = Number.isFinite(n) ? n : 0;
+          collected.push(out[b * 3 + c]);
         }
       }
     }
+  }
+
+  const mul = unitScaleHint || shouldScaleUnitDecimals(collected) ? 100 : 1;
+  for (let i = 0; i < 24; i++) {
+    out[i] = clamp(Math.round(out[i] * mul), -100, 100);
   }
   return out;
 }
 
 /**
- * Làm sạch, điền khuyết và giới hạn toàn bộ khóa của đối tượng adj (kể cả dehaze và hsl).
+ * Làm sạch, điền khuyết và giới hạn toàn bộ khóa của đối tượng adj (kể cả dehaze, hsl, split toning).
  */
-export function sanitizeAdj(partialAdj = {}) {
+export function sanitizeAdj(partialAdj = {}, { autoScaleUnitDecimals = false } = {}) {
   const src = partialAdj && typeof partialAdj === 'object' ? partialAdj : {};
   const out = createDefaultAdj();
+
+  const unitCandidates = [];
+  if (autoScaleUnitDecimals) {
+    for (const k of [...RANGE_SIGNED, ...RANGE_UNSIGNED]) {
+      if (k === 'lutIntensity') continue;
+      if (src[k] !== undefined && src[k] !== null) unitCandidates.push(src[k]);
+    }
+  }
+  const unitMul = autoScaleUnitDecimals && shouldScaleUnitDecimals(unitCandidates) ? 100 : 1;
 
   for (const k of RANGE_SIGNED) {
     if (src[k] !== undefined && src[k] !== null) {
       const n = Number(src[k]);
-      if (Number.isFinite(n)) out[k] = clamp(Math.round(n), -100, 100);
+      if (Number.isFinite(n)) out[k] = clamp(Math.round(n * unitMul), -100, 100);
     }
   }
 
   for (const k of RANGE_UNSIGNED) {
     if (src[k] !== undefined && src[k] !== null) {
       const n = Number(src[k]);
-      if (Number.isFinite(n)) out[k] = clamp(Math.round(n), 0, 100);
+      const m = k === 'lutIntensity' ? (n > 0 && n <= 1 && !Number.isInteger(n) ? 100 : 1) : unitMul;
+      if (Number.isFinite(n)) out[k] = clamp(Math.round(n * m), 0, 100);
     }
   }
 
-  out.hsl = sanitizeHsl(src.hsl);
+  for (const k of RANGE_HUE) {
+    if (src[k] !== undefined && src[k] !== null) {
+      const n = Number(src[k]);
+      if (Number.isFinite(n)) {
+        // Nếu Gemini trả hue chuẩn hóa 0..1 dạng thập phân, tự đổi sang độ 0..360
+        out[k] = normHueDeg(n > 0 && n < 1 ? n * 360 : n);
+      }
+    }
+  }
+
+  out.hsl = sanitizeHsl(src.hsl, { unitScaleHint: unitMul === 100 });
   out.lutId = typeof src.lutId === 'string' && src.lutId.trim() ? src.lutId.trim() : null;
 
   const rawRot = Number(src.rotation);
@@ -123,62 +189,308 @@ export function sanitizeAdj(partialAdj = {}) {
 }
 
 /**
- * Các bộ công thức màu dựng sẵn (không phụ thuộc LUT ngoài).
+ * Chuẩn hóa dữ liệu JSON từ Gemini (hỗ trợ cả schema lồng `adjustments.{light,color,hsl,splitToning,detail}`
+ * lẫn schema phẳng `adj`, kèm chuyển đổi thang -1..1 -> -100..100 và ánh xạ alias).
+ */
+export function normalizeAiPayload(parsed, availableLuts = []) {
+  const root = parsed && typeof parsed === 'object' ? parsed : {};
+  const nested = root.adjustments && typeof root.adjustments === 'object'
+    ? root.adjustments
+    : root.adj && typeof root.adj === 'object'
+      ? root.adj
+      : root;
+
+  const light = nested.light && typeof nested.light === 'object' ? nested.light : {};
+  const color = nested.color && typeof nested.color === 'object' ? nested.color : {};
+  const split = nested.splitToning && typeof nested.splitToning === 'object'
+    ? nested.splitToning
+    : nested.split_toning && typeof nested.split_toning === 'object'
+      ? nested.split_toning
+      : {};
+  const detail = nested.detail && typeof nested.detail === 'object' ? nested.detail : {};
+
+  const pick = (...vals) => vals.find((v) => v !== undefined && v !== null);
+  const flat = {
+    exposure: pick(light.exposure, nested.exposure),
+    contrast: pick(light.contrast, nested.contrast),
+    highlights: pick(light.highlights, nested.highlights),
+    shadows: pick(light.shadows, nested.shadows),
+    whites: pick(light.whites, nested.whites),
+    blacks: pick(light.blacks, nested.blacks),
+    fade: pick(light.fade, detail.fade, nested.fade),
+    temp: pick(color.temp, color.temperature, nested.temp, nested.temperature),
+    tint: pick(color.tint, nested.tint),
+    vibrance: pick(color.vibrance, nested.vibrance),
+    saturation: pick(color.saturation, color.sat, nested.saturation, nested.sat),
+    clarity: pick(detail.clarity, detail.texture, nested.clarity, nested.texture),
+    dehaze: pick(detail.dehaze, nested.dehaze),
+    sharpness: pick(detail.sharpness, detail.sharpen, nested.sharpness, nested.sharpen),
+    grain: pick(detail.grain, nested.grain),
+    vignette: pick(detail.vignette, nested.vignette),
+    shadowHue: pick(split.shadowHue, split.shadow_hue, nested.shadowHue, nested.shadow_hue),
+    shadowSat: pick(split.shadowSat, split.shadow_sat, split.shadowSaturation, nested.shadowSat, nested.shadow_sat),
+    highlightHue: pick(split.highlightHue, split.highlight_hue, nested.highlightHue, nested.highlight_hue),
+    highlightSat: pick(split.highlightSat, split.highlight_sat, split.highlightSaturation, nested.highlightSat, nested.highlight_sat),
+    hsl: pick(nested.hsl, root.hsl),
+    lutId: pick(nested.lutId, root.lutId),
+    lutIntensity: pick(nested.lutIntensity, root.lutIntensity, 100)
+  };
+
+  // Kiểm tra trường hợp exposure trả về EV dạng -2..2 thập phân nhỏ riêng lẻ trong khi các field khác là số nguyên
+  const cleanAdj = sanitizeAdj(flat, { autoScaleUnitDecimals: true });
+  const rawExp = Number(flat.exposure);
+  const nonExpVals = [...RANGE_SIGNED, ...RANGE_UNSIGNED]
+    .filter((k) => k !== 'exposure' && k !== 'lutIntensity' && flat[k] !== undefined && flat[k] !== null)
+    .map((k) => Number(flat[k]))
+    .filter(Number.isFinite);
+  const othersLookPercent = nonExpVals.some((v) => Math.abs(v) > 2);
+  if (othersLookPercent && Number.isFinite(rawExp) && !Number.isInteger(rawExp) && Math.abs(rawExp) <= 2) {
+    // 1 EV tương đương ~50 trên thanh exposure (-100..100 => -2..+2 EV)
+    cleanAdj.exposure = clamp(Math.round(rawExp * 50), -100, 100);
+  }
+
+  // Bảo vệ lutId tồn tại trong kho
+  if (cleanAdj.lutId && (!Array.isArray(availableLuts) || !availableLuts.some((l) => l.id === cleanAdj.lutId))) {
+    cleanAdj.lutId = null;
+  }
+
+  const summary = typeof root.summary === 'string' && root.summary.trim()
+    ? root.summary.trim()
+    : typeof root.note === 'string'
+      ? root.note.trim()
+      : '';
+
+  return { adj: cleanAdj, summary };
+}
+
+/**
+ * Nhân tỉ lệ trực tiếp bộ thông số AI theo thanh Cường độ AI (0%..150%, mặc định 100%).
+ * Giữ nguyên góc hue của Split Toning và góc xoay/lật ảnh.
+ */
+export function scaleAdj(baseAdj, intensityPct = 100) {
+  const src = sanitizeAdj(baseAdj);
+  const s = clamp((Number(intensityPct) || 0) / 100, 0, 1.5);
+  const out = createDefaultAdj();
+
+  for (const k of RANGE_SIGNED) {
+    out[k] = clamp(Math.round(src[k] * s), -100, 100);
+  }
+  for (const k of RANGE_UNSIGNED) {
+    if (k === 'lutIntensity') {
+      out.lutIntensity = src.lutId ? clamp(Math.round(src.lutIntensity * s), 0, 100) : 100;
+    } else {
+      out[k] = clamp(Math.round(src[k] * s), 0, 100);
+    }
+  }
+  out.shadowHue = src.shadowHue;
+  out.highlightHue = src.highlightHue;
+  out.hsl = src.hsl.map((v) => clamp(Math.round(v * s), -100, 100));
+  out.lutId = s > 0 ? src.lutId : null;
+  out.rotation = src.rotation;
+  out.flipH = src.flipH;
+  return out;
+}
+
+function describeHueToneVi(deg) {
+  const d = normHueDeg(deg);
+  if (d < 18 || d >= 340) return 'Đỏ';
+  if (d < 44) return 'Cam';
+  if (d < 68) return 'Vàng';
+  if (d < 150) return 'Lục';
+  if (d < 205) return 'Teal';
+  if (d < 252) return 'Xanh lạnh';
+  if (d < 292) return 'Tím';
+  return 'Hồng tím';
+}
+
+const ADJ_LABELS_VI = Object.freeze({
+  exposure: 'Phơi sáng',
+  contrast: 'Tương phản',
+  highlights: 'Vùng sáng',
+  shadows: 'Vùng tối',
+  whites: 'Điểm trắng',
+  blacks: 'Điểm đen',
+  temp: 'Nhiệt độ',
+  tint: 'Sắc thái',
+  vibrance: 'Rực màu',
+  saturation: 'Bão hòa',
+  clarity: 'Nổi khối',
+  dehaze: 'Khử mù',
+  sharpness: 'Sắc nét',
+  vignette: 'Tối góc',
+  grain: 'Hạt phim',
+  fade: 'Mờ đen'
+});
+
+const HSL_BAND_LABELS_VI = Object.freeze(['Đỏ', 'Cam', 'Vàng', 'Lục', 'Teal', 'Lam', 'Tím', 'Hồng']);
+const HSL_PROP_LABELS_VI = Object.freeze(['sắc độ', 'bão hòa', 'độ sáng']);
+
+/**
+ * Tóm tắt 4–6 thay đổi nổi bật nhất AI vừa áp dụng để hiển thị dạng thẻ chip gọn.
+ */
+export function summarizeAdjChanges(targetAdj, maxItems = 6) {
+  const a = sanitizeAdj(targetAdj);
+  const items = [];
+  const fmt = (v) => (v > 0 ? `+${v}` : String(v));
+
+  for (const [k, label] of Object.entries(ADJ_LABELS_VI)) {
+    const v = a[k] || 0;
+    if (Math.abs(v) >= 6) {
+      items.push({ label: `${label} ${fmt(v)}`, weight: Math.abs(v) * (k === 'exposure' || k === 'temp' || k === 'contrast' ? 1.2 : 1) });
+    }
+  }
+
+  if (a.shadowSat >= 6) {
+    items.push({
+      label: `Ám tối ${describeHueToneVi(a.shadowHue)} +${a.shadowSat}`,
+      weight: a.shadowSat * 1.25
+    });
+  }
+  if (a.highlightSat >= 6) {
+    items.push({
+      label: `Ám sáng ${describeHueToneVi(a.highlightHue)} +${a.highlightSat}`,
+      weight: a.highlightSat * 1.25
+    });
+  }
+
+  for (let b = 0; b < 8; b++) {
+    for (let c = 0; c < 3; c++) {
+      const v = a.hsl[b * 3 + c] || 0;
+      if (Math.abs(v) >= 8) {
+        const band = HSL_BAND_LABELS_VI[b];
+        const shortProp = c === 0 ? 'Hue' : c === 1 ? 'Sat' : 'Lum';
+        items.push({
+          label: `HSL ${band} ${shortProp} ${fmt(v)}`,
+          title: `HSL ${band} (${HSL_PROP_LABELS_VI[c]}) ${fmt(v)}`,
+          weight: Math.abs(v) * 0.95
+        });
+      }
+    }
+  }
+
+  items.sort((x, y) => y.weight - x.weight);
+  return items.slice(0, clamp(maxItems, 1, 8));
+}
+
+/**
+ * Các bộ công thức màu dựng sẵn — tận dụng đầy đủ WB, HSL, Split Toning, Fade và Grain
+ * để 6 công thức cho 6 sắc thái điện ảnh/phim khác biệt rõ ràng ngay lập tức.
  */
 export function getBuiltInPresets() {
   return [
     {
       id: 'preset_natural',
       name: 'Trong trẻo tự nhiên',
-      description: 'Giữ màu trung thực, mở nhẹ vùng tối và tăng độ trong.',
-      adj: sanitizeAdj({ contrast: 10, highlights: -14, shadows: 14, vibrance: 12, clarity: 8, dehaze: 8, sharpness: 12 })
+      description: 'Mở sáng sạch, tách khối nhẹ và màu lá/trời tươi trung thực.',
+      adj: sanitizeAdj({
+        exposure: 6, contrast: 14, highlights: -16, shadows: 20, whites: 12, blacks: -8,
+        temp: 2, tint: -2, vibrance: 20, clarity: 10, dehaze: 10, sharpness: 14,
+        shadowHue: 205, shadowSat: 3, highlightHue: 44, highlightSat: 2,
+        hsl: [
+          0, 6, 0,
+          -2, 8, 6,
+          -4, 6, 4,
+          10, 12, -4,
+          0, 14, 2,
+          -6, 16, -8,
+          0, -6, 0,
+          0, -4, 0
+        ]
+      })
     },
     {
       id: 'preset_warm_film',
       name: 'Phim ấm hoài niệm',
-      description: 'Tông nắng dịu, điểm đen mềm và chút hạt phim mịn.',
+      description: 'Ám vàng Kodak dịu, nâng điểm đen mềm và hạt phim cổ điển.',
       adj: sanitizeAdj({
-        exposure: 4, contrast: 12, highlights: -22, shadows: 12, blacks: -8,
-        temp: 18, tint: 4, vibrance: 10, saturation: -4, fade: 14, grain: 14, vignette: -12,
-        hsl: [0, -6, 0, -4, 8, 4, -10, -8, 4, -16, -24, -6, 0, -10, 0, -8, -14, -4, 0, 0, 0, 0, 0, 0]
+        exposure: 4, contrast: 12, highlights: -32, shadows: 20, blacks: -6,
+        temp: 28, tint: 8, vibrance: 12, saturation: -10, clarity: -4,
+        fade: 26, grain: 20, vignette: -18,
+        shadowHue: 185, shadowSat: 16, highlightHue: 42, highlightSat: 28,
+        hsl: [
+          6, -10, 2,
+          -4, 14, 6,
+          -14, -12, 4,
+          -24, -44, -8,
+          -10, -28, -4,
+          -16, -34, -6,
+          0, -20, 0,
+          0, -18, 0
+        ]
       })
     },
     {
       id: 'preset_teal_orange',
       name: 'Điện ảnh Teal & Cam',
-      description: 'Tương phản sâu, tách biệt tông da ấm và nền xanh lạnh.',
+      description: 'Bóng tối xanh Teal sâu, vùng sáng/da cam ấm rực chất phim.',
       adj: sanitizeAdj({
-        contrast: 22, highlights: -26, shadows: 10, blacks: -12,
-        temp: 6, vibrance: 16, clarity: 14, dehaze: 12, vignette: -18,
-        hsl: [4, 6, 0, -2, 12, 4, -14, -10, 0, -24, -30, -8, -14, 18, -4, -16, 16, -8, 0, -12, 0, 0, -10, 0]
+        contrast: 28, highlights: -34, shadows: 14, whites: 6, blacks: -16,
+        temp: 4, tint: 2, vibrance: 18, saturation: -6, clarity: 18, dehaze: 14,
+        fade: 10, grain: 10, vignette: -26,
+        shadowHue: 192, shadowSat: 44, highlightHue: 32, highlightSat: 34,
+        hsl: [
+          10, 14, -4,
+          -4, 24, 10,
+          -28, -22, -4,
+          48, -46, -16,
+          10, 34, -6,
+          -26, 26, -14,
+          0, -45, -10,
+          0, -38, -8
+        ]
       })
     },
     {
       id: 'preset_jp_airy',
       name: 'Sáng nhẹ phong cách Nhật',
-      description: 'Sáng trong, giảm gắt vùng sáng, sắc xanh dịu mát.',
+      description: 'Sáng mịn, tương phản thấp, xanh bạc hà mát và mờ đen nhẹ.',
       adj: sanitizeAdj({
-        exposure: 12, contrast: -8, highlights: -30, shadows: 26, whites: 8,
-        temp: -8, tint: 2, vibrance: 8, saturation: -10, fade: 10,
-        hsl: [0, -8, 6, 0, -6, 6, -6, -14, 6, -10, -18, 6, 6, 10, 6, -8, 6, 4, 0, 0, 0, 0, 0, 0]
+        exposure: 16, contrast: -14, highlights: -18, shadows: 22, whites: 20, blacks: 4,
+        temp: -14, tint: -6, vibrance: 10, saturation: -16, clarity: -8,
+        fade: 14, grain: 8,
+        shadowHue: 195, shadowSat: 16, highlightHue: 52, highlightSat: 8,
+        hsl: [
+          0, -12, 8,
+          0, -8, 8,
+          -8, -20, 8,
+          22, -24, 12,
+          -6, 18, 12,
+          -14, -10, 14,
+          0, -24, 8,
+          0, -18, 8
+        ]
       })
     },
     {
       id: 'preset_night_street',
       name: 'Phố đêm tương phản',
-      description: 'Khử mù ánh đèn, giữ điểm tối chắc và làm nổi khối.',
+      description: 'Tương phản gắt, bóng xanh đậm và ánh neon tím/xanh ngọc nổi khối.',
       adj: sanitizeAdj({
-        contrast: 24, highlights: -36, shadows: 18, blacks: -14,
-        temp: -10, tint: 6, vibrance: 18, clarity: 18, dehaze: 16, sharpness: 16, vignette: -20
+        exposure: -6, contrast: 32, highlights: -44, shadows: 18, whites: 14, blacks: -22,
+        temp: -18, tint: 16, vibrance: 22, clarity: 24, dehaze: 20, sharpness: 18,
+        grain: 14, vignette: -30,
+        shadowHue: 222, shadowSat: 38, highlightHue: 320, highlightSat: 18,
+        hsl: [
+          6, 18, 2,
+          -6, 16, 4,
+          -18, -32, -8,
+          38, -50, -22,
+          8, 38, 6,
+          -12, 30, -10,
+          12, 26, 0,
+          -6, 30, 4
+        ]
       })
     },
     {
       id: 'preset_bw_classic',
       name: 'Đen trắng cổ điển',
-      description: 'Đơn sắc tương phản cân bằng kèm hạt phim nhẹ.',
+      description: 'Đơn sắc giàu chiều sâu, tương phản sắc nét và hạt phim analog.',
       adj: sanitizeAdj({
-        contrast: 26, highlights: -20, shadows: 12, whites: 12, blacks: -14,
-        saturation: -100, clarity: 16, dehaze: 10, grain: 16, vignette: -16
+        contrast: 34, highlights: -24, shadows: 16, whites: 18, blacks: -20,
+        saturation: -100, clarity: 22, dehaze: 14, sharpness: 14,
+        fade: 8, grain: 22, vignette: -22,
+        shadowSat: 0, highlightSat: 0
       })
     }
   ];
@@ -1022,11 +1334,19 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
   const vib = (adj.vibrance || 0) / 100;
   const sat = (adj.saturation || 0) / 100;
   const fad = (adj.fade || 0) / 100;
+  const shH = (((Number(adj.shadowHue) || 0) % 360) + 360) % 360 / 360;
+  const shS = clamp((Number(adj.shadowSat) || 0) / 100, 0, 1);
+  const hiH = (((Number(adj.highlightHue) || 0) % 360) + 360) % 360 / 360;
+  const hiS = clamp((Number(adj.highlightSat) || 0) / 100, 0, 1);
+  const sTint = shS > 0 ? hslToRgb(shH, 1, 0.5) : null;
+  const sTintL = sTint ? luma709(sTint[0], sTint[1], sTint[2]) : 0;
+  const hTint = hiS > 0 ? hslToRgb(hiH, 1, 0.5) : null;
+  const hTintL = hTint ? luma709(hTint[0], hTint[1], hTint[2]) : 0;
   const li = lutRec && adj.lutId ? (adj.lutIntensity ?? 100) / 100 : 0;
 
-  let wbR = 1 + 0.25 * tmp + 0.1 * tnt;
-  let wbG = 1 - 0.2 * tnt;
-  let wbB = 1 - 0.25 * tmp + 0.1 * tnt;
+  let wbR = Math.max(0.08, 1 + 0.48 * tmp + 0.16 * tnt);
+  let wbG = Math.max(0.08, 1 - 0.34 * tnt);
+  let wbB = Math.max(0.08, 1 - 0.48 * tmp + 0.16 * tnt);
   const wbL = luma709(wbR, wbG, wbB) || 1;
   wbR /= wbL; wbG /= wbL; wbB /= wbL;
   const expMul = Math.pow(2, ex * 2);
@@ -1066,12 +1386,12 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
 
     const linL = luma709(r, g, b);
     if (hi < 0) {
-      const k = -hi * 1.6, over = Math.max(linL - 0.35, 0);
-      const tgt = Math.min(linL, 0.35) + over / (1 + k * over * 1.8);
+      const k = -hi * 2.6, over = Math.max(linL - 0.25, 0);
+      const tgt = Math.min(linL, 0.25) + over / (1 + k * over * 2.2);
       const s = tgt / Math.max(linL, 1e-5);
       r *= s; g *= s; b *= s;
     } else if (hi > 0) {
-      const s = 1 + hi * 0.6 * smoothstep(0.2, 0.9, linL);
+      const s = 1 + hi * 0.85 * smoothstep(0.18, 0.85, linL);
       r *= s; g *= s; b *= s;
     }
 
@@ -1087,25 +1407,41 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
 
     // Shadows / Whites / Blacks / Contrast / Fade
     const l = luma709(r, g, b);
-    const shMul = 1 + sh * (sh >= 0 ? 1.2 : 0.7) * smoothstep(0, 0.12, l) * (1 - smoothstep(0.15, 0.65, l));
-    const whMul = 1 + wh * 0.3 * smoothstep(0.7, 1.1, l);
-    const bp = -bl * 0.12;
-    r = clamp01(((r * shMul * whMul) - bp) / (1 - bp));
-    g = clamp01(((g * shMul * whMul) - bp) / (1 - bp));
-    b = clamp01(((b * shMul * whMul) - bp) / (1 - bp));
+    if (sh > 0) {
+      const shMask = smoothstep(0, 0.06, l) * (1 - smoothstep(0.22, 0.72, l));
+      r = r + sh * 0.18 * shMask * (1 - r);
+      g = g + sh * 0.18 * shMask * (1 - g);
+      b = b + sh * 0.18 * shMask * (1 - b);
+      const mul = 1 + sh * 0.50 * shMask;
+      r *= mul; g *= mul; b *= mul;
+    } else if (sh < 0) {
+      const shMask = smoothstep(0, 0.04, l) * (1 - smoothstep(0.18, 0.62, l));
+      const mul = 1 + sh * 0.82 * shMask;
+      r *= mul; g *= mul; b *= mul;
+    }
+    const whMul = 1 + wh * 0.42 * smoothstep(0.55, 1.05, l);
+    const bp = -bl * 0.18;
+    r = clamp01(((r * whMul) - bp) / Math.max(1 - bp, 1e-4));
+    g = clamp01(((g * whMul) - bp) / Math.max(1 - bp, 1e-4));
+    b = clamp01(((b * whMul) - bp) / Math.max(1 - bp, 1e-4));
 
     if (con > 0) {
-      const sc = (v) => v + (v * v * (3 - 2 * v) - v) * con * 0.85;
+      const amt = Math.min(con * 1.05, 1);
+      const sc = (v) => v + (v * v * (3 - 2 * v) - v) * amt;
       r = sc(r); g = sc(g); b = sc(b);
     } else if (con < 0) {
-      const f = 1 + 0.6 * con;
+      const f = 1 + 0.65 * con;
       r = 0.5 + (r - 0.5) * f; g = 0.5 + (g - 0.5) * f; b = 0.5 + (b - 0.5) * f;
     }
 
     if (fad > 0) {
-      r = r * (1 - 0.22 * fad) + 0.22 * fad;
-      g = g * (1 - 0.22 * fad) + 0.22 * fad;
-      b = b * (1 - 0.22 * fad) + 0.22 * fad;
+      const lift = fad * 0.30;
+      const fm = 1 - smoothstep(0, 0.72, luma709(r, g, b));
+      const add = lift * (0.12 + (1 - 0.12) * fm);
+      const mul = 1 - lift * 0.35;
+      r = r * mul + add;
+      g = g * mul + add;
+      b = b * mul + add;
     }
 
     // Vibrance + Saturation
@@ -1115,7 +1451,7 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
       const h = rgbToHsl(clamp01(r), clamp01(g), clamp01(b))[0];
       const sk = 0.5 + 0.5 * smoothstep(0, 0.1, Math.abs(h - 0.07));
       const lv = luma709(r, g, b);
-      const f = 1 + vib * (1 - sa) * sk;
+      const f = 1 + vib * 1.25 * (1 - sa) * sk;
       r = lv + (r - lv) * f; g = lv + (g - lv) * f; b = lv + (b - lv) * f;
     }
 
@@ -1125,6 +1461,27 @@ function simulateGradeOnSample(sampleImgData, adj, lutRec = null) {
       r = clamp01(ls + (r - ls) * f);
       g = clamp01(ls + (g - ls) * f);
       b = clamp01(ls + (b - ls) * f);
+    }
+
+    // Split Toning
+    if (sTint || hTint) {
+      const sl = luma709(r, g, b);
+      if (sTint) {
+        const sMask = Math.pow(Math.max(1 - smoothstep(0, 0.64, sl), 0), 1.25) * smoothstep(0, 0.035, sl);
+        const w = clamp01(shS * sMask * 0.85);
+        const tr = clamp01(r + (sTint[0] - sTintL) * 0.62 + 0.04 * (sTint[0] - 0.5));
+        const tg = clamp01(g + (sTint[1] - sTintL) * 0.62 + 0.04 * (sTint[1] - 0.5));
+        const tb = clamp01(b + (sTint[2] - sTintL) * 0.62 + 0.04 * (sTint[2] - 0.5));
+        r += (tr - r) * w; g += (tg - g) * w; b += (tb - b) * w;
+      }
+      if (hTint) {
+        const hMask = smoothstep(0.28, 0.90, sl) * (1 - smoothstep(0.94, 1, sl) * 0.35);
+        const w = clamp01(hiS * hMask * 0.85);
+        const tr = clamp01(r + (hTint[0] - hTintL) * 0.62 + 0.04 * (hTint[0] - 0.5));
+        const tg = clamp01(g + (hTint[1] - hTintL) * 0.62 + 0.04 * (hTint[1] - 0.5));
+        const tb = clamp01(b + (hTint[2] - hTintL) * 0.62 + 0.04 * (hTint[2] - 0.5));
+        r += (tr - r) * w; g += (tg - g) * w; b += (tb - b) * w;
+      }
     }
 
     // 3D LUT
@@ -1259,16 +1616,21 @@ export async function suggestColorGrades(sourceOrImageData, lutMetas = [], { loa
   const cinematicCandidates = [];
   const cineFallbackAdj = sanitizeAdj({
     ...baseAuto,
-    contrast: clamp(baseAuto.contrast + 12, -100, 100),
-    highlights: clamp(baseAuto.highlights - 12, -100, 100),
-    blacks: clamp(baseAuto.blacks - 8, -100, 100),
-    clarity: clamp(baseAuto.clarity + 8, -100, 100),
-    vignette: -14,
-    hsl: [2, 6, 0, -2, 10, 4, -12, -10, 0, -20, -24, -6, -12, 14, -4, -14, 14, -6, 0, -8, 0, 0, -8, 0]
+    contrast: clamp(baseAuto.contrast + 16, -100, 100),
+    highlights: clamp(baseAuto.highlights - 18, -100, 100),
+    blacks: clamp(baseAuto.blacks - 10, -100, 100),
+    clarity: clamp(baseAuto.clarity + 10, -100, 100),
+    fade: 8,
+    vignette: -20,
+    shadowHue: 192,
+    shadowSat: 34,
+    highlightHue: 32,
+    highlightSat: 26,
+    hsl: [8, 10, -2, -4, 18, 8, -22, -16, -2, 38, -36, -12, 8, 26, -4, -22, 22, -10, 0, -32, -6, 0, -28, -6]
   });
   cinematicCandidates.push({
     name: 'Điện ảnh chiều sâu',
-    description: 'Tăng tương phản khối, nhấn sắc lạnh vùng tối và giữ da ấm.',
+    description: 'Bóng tối xanh Teal sâu, nhấn tông da/vùng sáng ấm cam rõ rệt.',
     adj: cineFallbackAdj,
     lutId: null,
     ...simulateGradeOnSample(sample, cineFallbackAdj, null)
@@ -1304,23 +1666,33 @@ export async function suggestColorGrades(sourceOrImageData, lutMetas = [], { loa
   const warmFilmAdj = sanitizeAdj({
     ...baseAuto,
     exposure: clamp(baseAuto.exposure + 4, -100, 100),
-    highlights: clamp(baseAuto.highlights - 14, -100, 100),
-    temp: clamp(baseAuto.temp + 14, -100, 100),
-    tint: clamp(baseAuto.tint + 3, -100, 100),
-    saturation: -4,
-    fade: 12,
-    grain: 12,
-    vignette: -10
+    highlights: clamp(baseAuto.highlights - 22, -100, 100),
+    temp: clamp(baseAuto.temp + 24, -100, 100),
+    tint: clamp(baseAuto.tint + 6, -100, 100),
+    saturation: -8,
+    fade: 22,
+    grain: 18,
+    vignette: -16,
+    shadowHue: 186,
+    shadowSat: 14,
+    highlightHue: 42,
+    highlightSat: 24,
+    hsl: [4, -6, 0, -2, 12, 6, -12, -10, 4, -20, -34, -6, -8, -22, 0, -14, -26, -4, 0, -14, 0, 0, -12, 0]
   });
   const airyCoolAdj = sanitizeAdj({
     ...baseAuto,
-    exposure: clamp(baseAuto.exposure + 10, -100, 100),
-    contrast: clamp(baseAuto.contrast - 8, -100, 100),
-    highlights: clamp(baseAuto.highlights - 18, -100, 100),
-    shadows: clamp(baseAuto.shadows + 14, -100, 100),
-    temp: clamp(baseAuto.temp - 10, -100, 100),
-    saturation: -8,
-    fade: 8
+    exposure: clamp(baseAuto.exposure + 14, -100, 100),
+    contrast: clamp(baseAuto.contrast - 14, -100, 100),
+    highlights: clamp(baseAuto.highlights - 30, -100, 100),
+    shadows: clamp(baseAuto.shadows + 24, -100, 100),
+    temp: clamp(baseAuto.temp - 16, -100, 100),
+    tint: clamp(baseAuto.tint - 6, -100, 100),
+    saturation: -14,
+    fade: 18,
+    shadowHue: 196,
+    shadowSat: 18,
+    highlightHue: 50,
+    highlightSat: 10
   });
 
   // Nếu ảnh vốn ấm -> đề xuất phương án sáng mát đối lập; nếu ảnh trung tính/lạnh -> đề xuất phim ấm
@@ -1673,18 +2045,63 @@ export async function requestAiColorGrade(
     : '';
 
   const systemInstruction = [
-    'Bạn là chuyên gia chỉnh màu ảnh chuyên nghiệp (Colorist).',
-    'Hãy phân tích bức ảnh và yêu cầu của người dùng, trả về DUY NHẤT một đối tượng JSON theo cấu trúc:',
-    '{ "note": "Giải thích ngắn gọn bằng tiếng Việt (1-2 câu)", "adj": { ... } }',
-    'Các khóa hợp lệ trong "adj":',
-    '- [-100..100]: exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, clarity, dehaze, vignette',
-    '- [0..100]: sharpness, grain, fade, lutIntensity',
-    '- hsl: mảng đúng 24 số nguyên [-100..100] cho 8 dải (đỏ, cam, vàng, lục, lục lam, lam, tím, hồng tím) × [hue, sat, lum]',
-    '- lutId: chuỗi id trong danh sách LUT cho sẵn hoặc null.',
-    'Ưu tiên tinh tế, giữ chi tiết vùng sáng/tối và bảo vệ màu da tự nhiên, không đẩy thông số quá gắt.'
+    'Bạn là Senior Colorist (chuyên gia chỉnh màu điện ảnh và phim ảnh).',
+    'Nhiệm vụ: Phân tích kỹ chủ thể, ánh sáng và bảng màu thực tế của bức ảnh để tạo công thức chỉnh màu CÓ CHỦ ĐÍCH, ĐỦ LỰC, nhìn thấy khác biệt rõ rệt ngay khi bật/tắt "Giữ xem gốc".',
+    'TRẢ VỀ DUY NHẤT một đối tượng JSON hợp lệ (không thêm markdown, không giải thích ngoài JSON) theo đúng cấu trúc:',
+    '{',
+    '  "summary": "1-2 câu tiếng Việt súc tích, nêu rõ lý do chỉnh dựa trên chủ thể thực tế của ảnh.",',
+    '  "adjustments": {',
+    '    "light": {',
+    '      "exposure": 0, "contrast": 0, "highlights": 0, "shadows": 0, "whites": 0, "blacks": 0, "fade": 0',
+    '    },',
+    '    "color": {',
+    '      "temp": 0, "tint": 0, "vibrance": 0, "saturation": 0',
+    '    },',
+    '    "hsl": {',
+    '      "red": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "orange": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "yellow": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "green": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "cyan": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "blue": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "purple": { "hue": 0, "sat": 0, "lum": 0 },',
+    '      "magenta": { "hue": 0, "sat": 0, "lum": 0 }',
+    '    },',
+    '    "splitToning": {',
+    '      "shadowHue": 0, "shadowSat": 0, "highlightHue": 0, "highlightSat": 0',
+    '    },',
+    '    "detail": {',
+    '      "clarity": 0, "dehaze": 0, "sharpness": 0, "grain": 0, "vignette": 0',
+    '    }',
+    '  },',
+    '  "lutId": null,',
+    '  "lutIntensity": 100',
+    '}',
+    '',
+    'QUY TẮC THANG ĐO BẮT BUỘC (tuyệt đối dùng SỐ NGUYÊN, KHÔNG dùng thập phân -1..1):',
+    '- [-100..100]: exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, clarity, dehaze, vignette (âm = tối góc), và toàn bộ hsl.*.hue / sat / lum.',
+    '- [0..100]: fade, sharpness, grain, shadowSat, highlightSat, lutIntensity.',
+    '- [0..360]: shadowHue, highlightHue (góc độ màu: 30=Cam ấm, 45=Vàng nắng, 190=Teal/Lục lam, 220=Xanh lạnh, 280=Tím, 325=Hồng tím).',
+    '- lutId: chỉ chọn chuỗi id từ danh sách LUT nếu thật sự hợp; nếu không để null.',
+    '',
+    'QUY ƯỚC CHIỀU HUE CỦA HSL (quan trọng):',
+    '- red (0°) ↔ orange (30°) ↔ yellow (60°) ↔ green (120°) ↔ cyan/teal (180°) ↔ blue (240°) ↔ purple (270°) ↔ magenta (300°).',
+    '- Ví dụ: green hue +30..+55 kéo lá cây sang Teal; green hue -25..-45 kéo lá cây sang Vàng ấm/ô liu.',
+    '- Ví dụ: blue hue -20..-40 kéo nền trời sang Teal/Aqua.',
+    '',
+    'QUY TẮC PHỐI MÀU CÓ LỰC & CHỦ ĐÍCH:',
+    '- TUYỆT ĐỐI tránh kéo quá nhát tay (±2 đến ±5) khiến ảnh gần như không đổi.',
+    '- Với thông số chính cần có biên độ nhìn ra ngay: contrast (±12..32), highlights/shadows (±18..48), temp/tint (±10..32), HSL trọng tâm (±18..55), Split Toning shadowSat/highlightSat (14..45), fade (10..30 khi theo chất phim).',
+    '- Nếu người dùng ĐỂ TRỐNG mô tả: tự chọn một hướng phối màu rõ ràng, giàu chiều sâu tôn chủ thể (ví dụ chân dung giữ da cam đẹp + nền dịu mát; phong cảnh đẩy chiều sâu sáng tối + tách bầu trời/cây xanh; ảnh đêm tạo tương phản lạnh/neon).',
+    '- Nếu người dùng NHẬP MÔ TẢ CỤ THỂ (phim Kodak ấm, Teal & Cam, Nhật trong trẻo, đen trắng gắt, cyberpunk...): ưu tiên tuyệt đối để đạt đúng sắc độ đó ngay từ lần áp đầu tiên.'
   ].join('\n');
 
-  const userPrompt = `${(promptText || 'Phối màu hài hòa, tự nhiên và có chiều sâu cho bức ảnh này.').trim()}${fpContext}${lutContext}`;
+  const trimmedReq = (promptText || '').trim();
+  const userPrompt = (
+    trimmedReq
+      ? `Yêu cầu phong cách của người dùng: "${trimmedReq}". Hãy phối màu đủ lực để thể hiện rõ nét phong cách này trên bức ảnh.`
+      : 'Người dùng không nhập mô tả cụ thể. Hãy phân tích chủ thể và tự chọn một phong cách phối màu nổi bật, có chiều sâu, khác biệt rõ rệt so với ảnh gốc nhưng vẫn hài hòa.'
+  ) + fpContext + lutContext;
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent?key=${encodeURIComponent(key)}`;
 
   const postGenerate = async (useThinkingConfig) => {
@@ -1755,17 +2172,15 @@ export async function requestAiColorGrade(
   }
 
   const parsed = extractJsonObject(rawText);
-  const rawAdj = parsed?.adj && typeof parsed.adj === 'object' ? parsed.adj : parsed;
-  const cleanAdj = sanitizeAdj(rawAdj);
+  const { adj: cleanAdj, summary } = normalizeAiPayload(parsed, availableLuts);
 
-  // Đảm bảo lutId do AI trả về tồn tại trong danh sách LUT hiện có
-  if (cleanAdj.lutId && (!Array.isArray(availableLuts) || !availableLuts.some((l) => l.id === cleanAdj.lutId))) {
-    cleanAdj.lutId = null;
-  }
+  console.log('[LumaGrade AI] Raw JSON:', parsed);
+  console.log('[LumaGrade AI] Normalized adj:', cleanAdj);
 
   return {
     adj: cleanAdj,
-    note: typeof parsed?.note === 'string' ? parsed.note.trim() : '',
+    summary,
+    note: summary,
     model: activeModel,
     raw: parsed
   };

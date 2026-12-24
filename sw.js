@@ -2,7 +2,7 @@
 // Chiến lược Network-First cho HTML/CSS/JS/manifest để ưu tiên bản mới nhất mỗi khi cập nhật GitHub Pages,
 // đồng thời vẫn mở và chỉnh màu được bình thường khi ngoại tuyến.
 
-const APP_VERSION = '20261225';
+const APP_VERSION = '20261227';
 const CACHE_NAME = `lumagrade-pwa-${APP_VERSION}`;
 
 const PRECACHE_ASSETS = [
@@ -11,9 +11,9 @@ const PRECACHE_ASSETS = [
   './manifest.json',
   `./style.css?v=${APP_VERSION}`,
   `./app.js?v=${APP_VERSION}`,
-  './engine.js?v=20261224',
-  './export.js?v=20261224',
-  './grading.js?v=20261224',
+  `./engine.js?v=${APP_VERSION}`,
+  `./export.js?v=${APP_VERSION}`,
+  `./grading.js?v=${APP_VERSION}`,
   './storage.js?v=20261224',
   './icons/icon-192.png',
   './icons/icon-512.png',

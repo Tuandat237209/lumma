@@ -16,7 +16,7 @@ in vec2 q;out vec4 o;
 uniform sampler2D u_img;uniform sampler3D u_lut;
 uniform vec2 u_rot,u_sz;
 uniform vec3 u_A,u_dmin,u_dsc,u_hsl[8];
-uniform float u_flip,u_ex,u_con,u_hi,u_sh,u_wh,u_bl,u_tmp,u_tnt,u_vib,u_sat,u_cla,u_shp,u_vig,u_grn,u_fad,u_dh,u_dg,u_hslOn,u_lutI,u_lutN;
+uniform float u_flip,u_ex,u_con,u_hi,u_sh,u_wh,u_bl,u_tmp,u_tnt,u_vib,u_sat,u_cla,u_shp,u_vig,u_grn,u_fad,u_dh,u_dg,u_shH,u_shS,u_hiH,u_hiS,u_hslOn,u_lutI,u_lutN;
 const vec3 LW=vec3(.2126,.7152,.0722);
 const float C[8]=float[8](0.,.0833,.1667,.3333,.5,.6667,.75,.8333);
 float lum(vec3 c){return dot(c,LW);}
@@ -50,7 +50,7 @@ void main(){
     dt+=(L0-lum(n*.25))*u_shp*1.8;}
   if(u_cla!=0.){
     float lb=max(log2(max(max(u_sz.x,u_sz.y),1.)/110.),0.),m=1.-(2.*L0-1.)*(2.*L0-1.);
-    dt+=(L0-lum(textureLod(u_img,s,lb).rgb))*u_cla*m*1.4;}
+    dt+=(L0-lum(textureLod(u_img,s,lb).rgb))*u_cla*m*1.45;}
   // dehaze: chong chia 0, chong NaN/am, clamp [0,1] truoc & sau bu gamma de anh khong toi den
   vec3 safeA=clamp(vec3(isnan(u_A.r)?.85:u_A.r,isnan(u_A.g)?.85:u_A.g,isnan(u_A.b)?.85:u_A.b),vec3(.35),vec3(1.));
   float dh=isnan(u_dh)?0.:clamp(u_dh,-1.,1.);
@@ -65,18 +65,18 @@ void main(){
     c=clamp(c*t+safeA*(1.-t),0.,1.);
   }
   c=clamp(c+dt,0.,1.);
-  // anh sang tuyen tinh: can bang trang + phoi sang
+  // anh sang tuyen tinh: can bang trang (tang luc cho Temp/Tint ro net) + phoi sang
   c=safePow(c,vec3(2.2));
-  vec3 wb=max(vec3(1.+.25*u_tmp+.1*u_tnt,1.-.2*u_tnt,1.-.25*u_tmp+.1*u_tnt),vec3(.05));
+  vec3 wb=max(vec3(1.+.48*u_tmp+.16*u_tnt,1.-.34*u_tnt,1.-.48*u_tmp+.16*u_tnt),vec3(.08));
   wb/=max(lum(wb),1e-4);
   c*=wb*exp2(clamp(u_ex,-1.,1.)*2.);
-  // cuu vung sang trong khong gian tuyen tinh (xu ly duoc ca gia tri > 1 do phoi sang): giu nguyen duoi 0.35
+  // cuu vung sang trong khong gian tuyen tinh: nguong 0.25, nen muot va ro hon khi keo am
   float linL=lum(c);
   if(u_hi<0.){
-    float k=-u_hi*1.6,over=max(linL-.35,0.);
-    float tgt=min(linL,.35)+over/(1.+k*over*1.8);
+    float k=-u_hi*2.6,over=max(linL-.25,0.);
+    float tgt=min(linL,.25)+over/(1.+k*over*2.2);
     c*=tgt/max(linL,1e-5);
-  }else if(u_hi>0.){c*=1.+u_hi*.6*smoothstep(.2,.9,linL);}
+  }else if(u_hi>0.){c*=1.+u_hi*.85*smoothstep(.18,.85,linL);}
   // nen mem chong chay gat khi tang phoi sang
   if(u_ex>0.){
     float knee=1.-.2*u_ex,r=max(1.-knee,1e-4);
@@ -84,28 +84,60 @@ void main(){
     c=min(c,vec3(knee))+(r*ov)/(r+ov);
   }
   c=safePow(c,vec3(1./2.2));
-  // vung toi / trang / den: nhan theo mat na, khong chen vao den tuyet doi
+  // vung toi / trang / den: nang lift mem khi keo duong de thay ro chi tiet vung toi
   float l=lum(c);
-  c*=1.+u_sh*mix(.7,1.2,step(0.,u_sh))*smoothstep(0.,.12,l)*(1.-smoothstep(.15,.65,l));
-  c*=1.+u_wh*.3*smoothstep(.7,1.1,l);
-  float bp=-u_bl*.12;c=(c-bp)/max(1.-bp,1e-4);
+  if(u_sh>0.){
+    float shMask=smoothstep(0.,.06,l)*(1.-smoothstep(.22,.72,l));
+    c+=u_sh*.18*shMask*(1.-c);
+    c*=1.+u_sh*.50*shMask;
+  }else if(u_sh<0.){
+    float shMask=smoothstep(0.,.04,l)*(1.-smoothstep(.18,.62,l));
+    c*=1.+u_sh*.82*shMask;
+  }
+  c*=1.+u_wh*.42*smoothstep(.55,1.05,l);
+  float bp=-u_bl*.18;c=(c-bp)/max(1.-bp,1e-4);
   c=clamp(c,0.,1.);
-  c=u_con>0.?mix(c,c*c*(3.-2.*c),u_con*.85):.5+(c-.5)*(1.+.6*u_con);
-  c=c*(1.-.22*u_fad)+.22*u_fad;
-  // mau: vibrance (tranh da nguoi) + saturation
+  c=u_con>0.?mix(c,c*c*(3.-2.*c),min(u_con*1.05,1.)):.5+(c-.5)*(1.+.65*u_con);
+  // fade kieu phim matte: nang diem den tap trung o vung toi, giu vung sang trong
+  if(u_fad>0.){
+    float lift=u_fad*.30;
+    float fm=1.-smoothstep(0.,.72,lum(c));
+    c=c*(1.-lift*.35)+lift*mix(.12,1.,fm);
+  }
+  // mau: vibrance (tranh da nguoi, du luc hon) + saturation
   if(u_vib!=0.){
     float mx=max(c.r,max(c.g,c.b)),sa=(mx-min(c.r,min(c.g,c.b)))/(mx+1e-4);
     float sk=.5+.5*smoothstep(0.,.1,abs(toHsl(clamp(c,0.,1.)).x-.07));
-    c=mix(vec3(lum(c)),c,1.+u_vib*(1.-sa)*sk);}
+    c=mix(vec3(lum(c)),c,1.+u_vib*1.25*(1.-sa)*sk);}
   c=clamp(mix(vec3(lum(c)),c,1.+u_sat),0.,1.);
-  // HSL 8 dai: noi suy tuyen tinh giua cac tam dai; bao ve hai dau den/trang
+  // HSL 8 dai: bien do hue rong hon (+-50 do), bao hoa nhe nhang hon cho vung mau diu, bao ve xam/den
   if(u_hslOn>.5){
     vec3 h=toHsl(c),P=vec3(0.);
     for(int i=0;i<8;i++){float a=C[i],b=i<7?C[i+1]:1.;if(h.x>=a&&h.x<b)P=mix(u_hsl[i],u_hsl[(i+1)%8],(h.x-a)/max(b-a,1e-4));}
-    float k=smoothstep(.04,.25,h.y)*smoothstep(.02,.12,h.z);
+    float k=smoothstep(.02,.16,h.y)*smoothstep(.015,.10,h.z);
     float lRoll=4.*h.z*(1.-h.z);
-    h.x=fract(h.x+P.x*.08*k);h.y=clamp(h.y*(1.+P.y*k),0.,1.);h.z=clamp(h.z+P.z*.25*k*lRoll,0.,1.);
+    h.x=fract(h.x+P.x*.14*k);
+    float sOut=P.y>=0.?h.y+(1.-h.y)*P.y*.45*k+h.y*P.y*.55*k:h.y*(1.+P.y*k);
+    h.y=clamp(sOut,0.,1.);
+    h.z=clamp(h.z+P.z*.32*k*lRoll,0.,1.);
     c=fromHsl(h);}
+  // Split Toning: am mau vung toi / vung sang giu nguyen do sang trung binh (chat dien anh & phim)
+  if(u_shS>0.||u_hiS>0.){
+    float sl=lum(c);
+    float sMask=pow(max(1.-smoothstep(0.,.64,sl),0.),1.25)*smoothstep(0.,.035,sl);
+    float hMask=smoothstep(.28,.90,sl)*(1.-smoothstep(.94,1.,sl)*.35);
+    if(u_shS>0.){
+      vec3 st=fromHsl(vec3(fract(u_shH),1.,.5));
+      vec3 sDelta=st-vec3(lum(st));
+      c=mix(c,clamp(c+sDelta*.62+.04*(st-.5),0.,1.),clamp(u_shS*sMask*.85,0.,1.));
+    }
+    if(u_hiS>0.){
+      vec3 ht=fromHsl(vec3(fract(u_hiH),1.,.5));
+      vec3 hDelta=ht-vec3(lum(ht));
+      c=mix(c,clamp(c+hDelta*.62+.04*(ht-.5),0.,1.),clamp(u_hiS*hMask*.85,0.,1.));
+    }
+    c=clamp(c,0.,1.);
+  }
   // 3D LUT (bu nua texel de noi suy chinh xac o mep)
   if(u_lutI>0.){
     vec3 lc=clamp((c-u_dmin)*u_dsc,0.,1.)*((u_lutN-1.)/max(u_lutN,1.))+.5/max(u_lutN,1.);
@@ -119,10 +151,11 @@ void main(){
   o=vec4(clamp(c,0.,1.),1.);
 }`;
 
-const NAMES='u_img u_lut u_rot u_sz u_A u_dmin u_dsc u_hsl u_flip u_ex u_con u_hi u_sh u_wh u_bl u_tmp u_tnt u_vib u_sat u_cla u_shp u_vig u_grn u_fad u_dh u_dg u_hslOn u_lutI u_lutN'.split(' ');
+const NAMES='u_img u_lut u_rot u_sz u_A u_dmin u_dsc u_hsl u_flip u_ex u_con u_hi u_sh u_wh u_bl u_tmp u_tnt u_vib u_sat u_cla u_shp u_vig u_grn u_fad u_dh u_dg u_shH u_shS u_hiH u_hiS u_hslOn u_lutI u_lutN'.split(' ');
 // uniform ← khóa adj (chia 100)
 const MAP={u_ex:'exposure',u_con:'contrast',u_hi:'highlights',u_sh:'shadows',u_wh:'whites',u_bl:'blacks',u_tmp:'temp',u_tnt:'tint',
-  u_vib:'vibrance',u_sat:'saturation',u_cla:'clarity',u_shp:'sharpness',u_vig:'vignette',u_grn:'grain',u_fad:'fade',u_dh:'dehaze'};
+  u_vib:'vibrance',u_sat:'saturation',u_cla:'clarity',u_shp:'sharpness',u_vig:'vignette',u_grn:'grain',u_fad:'fade',u_dh:'dehaze',
+  u_shS:'shadowSat',u_hiS:'highlightSat'};
 
 export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,loseContextOnDestroy=false,keepSource=true,onContextRestored=null}={}){
   const gl=canvas.getContext('webgl2',{antialias:false,preserveDrawingBuffer,powerPreference:'high-performance'});
@@ -281,6 +314,10 @@ export function createEngine(canvas,{maxSize=2048,preserveDrawingBuffer=false,lo
     gl.uniform2f(U.u_rot,Math.round(Math.cos(r)),Math.round(Math.sin(r)));
     gl.uniform2f(U.u_sz,Math.max(1,W),Math.max(1,H));gl.uniform1f(U.u_flip,last.flipH?1:0);
     for(const u in MAP)gl.uniform1f(U[u],num(MAP[u])/100);
+    gl.uniform1f(U.u_shH,(((num('shadowHue')%360)+360)%360)/360);
+    gl.uniform1f(U.u_shS,Math.min(1,Math.max(0,num('shadowSat')/100)));
+    gl.uniform1f(U.u_hiH,(((num('highlightHue')%360)+360)%360)/360);
+    gl.uniform1f(U.u_hiS,Math.min(1,Math.max(0,num('highlightSat')/100)));
     const dh=Math.min(1,Math.max(-1,num('dehaze')/100));if(dh!==dgKey){dgKey=dh;dgVal=dgamma(dh)}
     gl.uniform1f(U.u_dg,Number.isFinite(dgVal)?dgVal:1);gl.uniform3fv(U.u_A,A);
     const hs=last.hsl,on=Array.isArray(hs)&&hs.some(x=>Number.isFinite(+x)&&+x!==0);gl.uniform1f(U.u_hslOn,on?1:0);

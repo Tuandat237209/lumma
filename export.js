@@ -2,9 +2,9 @@
 // tạo ảnh thu nhỏ bản nháp, hỗ trợ chia sẻ Web Share API / tải tệp / xem trước nhấn giữ trên di động,
 // và xuất ngược công thức màu ra tệp .CUBE (3D LUT 17×17×17) cùng preset .XMP cho Lightroom.
 
-import { createEngine } from './engine.js?v=20261224';
+import { createEngine } from './engine.js?v=20261227';
 import { getLutById, LUT_TARGET_SIZE } from './storage.js?v=20261224';
-import { sanitizeAdj } from './grading.js?v=20261224';
+import { sanitizeAdj } from './grading.js?v=20261227';
 
 export const DEFAULT_EXPORT_MAX_EDGE = 2600;   // Giới hạn an toàn mặc định tránh tràn RAM trên di động
 export const MAX_GPU_EXPORT_EDGE = 16384;      // Trần tối đa khớp khuyến nghị của engine.js
@@ -585,6 +585,11 @@ export function exportXmpText(adjInput, { title = 'LumaGrade Preset', uuid = nul
    crs:GrainAmount="${a.grain}"
    crs:GrainSize="25"
    crs:GrainFrequency="50"
+   crs:SplitToningShadowHue="${a.shadowHue}"
+   crs:SplitToningShadowSaturation="${a.shadowSat}"
+   crs:SplitToningHighlightHue="${a.highlightHue}"
+   crs:SplitToningHighlightSaturation="${a.highlightSat}"
+   crs:SplitToningBalance="0"
 ${hslAttrs.join('\n')}
    crs:HasSettings="True">
    <crs:Name>
