@@ -1546,8 +1546,50 @@ window.addEventListener('pagehide', (e) => {
 });
 
 /* ==========================================================================
-   10. PWA (SERVICE WORKER & NÚT CÀI ĐẶT), DI TRÚ MÔ HÌNH CŨ & KHỞI ĐỘNG ENGINE
+   10. GIAO DIỆN COOL/WARM, PWA (SERVICE WORKER & NÚT CÀI ĐẶT), DI TRÚ MÔ HÌNH & KHỞI ĐỘNG
    ========================================================================== */
+
+const THEME_STORAGE_KEY = 'lumagrade_theme';
+const THEME_META_COLOR = { cool: '#171F29', warm: '#211B18' };
+const btnTheme = $('#btnTheme');
+const themeLabel = $('#themeLabel');
+
+function readSavedTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'warm' || saved === 'cool') return saved;
+  } catch { /* bỏ qua nếu trình duyệt chặn localStorage */ }
+  return document.documentElement.dataset.theme === 'warm' ? 'warm' : 'cool';
+}
+
+function applyTheme(theme, { persist = true } = {}) {
+  const next = theme === 'warm' ? 'warm' : 'cool';
+  document.documentElement.dataset.theme = next;
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute('content', THEME_META_COLOR[next]);
+  if (themeLabel) themeLabel.textContent = next === 'warm' ? 'Ấm' : 'Lạnh';
+  if (btnTheme) {
+    btnTheme.setAttribute('aria-pressed', String(next === 'warm'));
+    btnTheme.setAttribute(
+      'aria-label',
+      next === 'warm' ? 'Đang dùng tông Ấm — chạm để chuyển tông Lạnh' : 'Đang dùng tông Lạnh — chạm để chuyển tông Ấm'
+    );
+    btnTheme.title = next === 'warm' ? 'Tông Ấm (chạm đổi sang Lạnh)' : 'Tông Lạnh (chạm đổi sang Ấm)';
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch { /* bỏ qua */ }
+  }
+}
+
+applyTheme(readSavedTheme(), { persist: false });
+if (btnTheme) {
+  btnTheme.addEventListener('click', () => {
+    const cur = document.documentElement.dataset.theme === 'warm' ? 'warm' : 'cool';
+    applyTheme(cur === 'warm' ? 'cool' : 'warm');
+  });
+}
 
 let deferredInstallPrompt = null;
 let installDismissed = false;

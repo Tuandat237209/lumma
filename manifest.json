@@ -9,8 +9,8 @@
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "portrait-primary",
-  "background_color": "#1c1c1c",
-  "theme_color": "#242424",
+  "background_color": "#0F141B",
+  "theme_color": "#171F29",
   "categories": ["photo", "graphics", "utilities"],
   "icons": [
     {
